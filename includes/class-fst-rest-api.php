@@ -437,7 +437,8 @@ class FST_REST_API {
         // Build response with events.
         $data = array();
         foreach ( $shipments as $s ) {
-            $events = FST_Shipment::get_events( $s->id );
+            // No raw_data on this public answer (for a letter it is the raw USPS scan).
+            $events = FST_Shipment::public_events( FST_Shipment::get_events( $s->id ) );
             $data[] = array(
                 'tracking_number' => $s->tracking_number,
                 'carrier'         => $s->carrier,

@@ -406,6 +406,12 @@ class FST_Tracker {
      * @return true|WP_Error
      */
     private function maybe_promote_to_easypost( $shipment ) {
+        // Only USPS packages go to EasyPost. A USPS letter (usps_letter) is
+        // tracked through IV-MTR and must never become a paid EasyPost tracker.
+        if ( ! isset( $shipment->carrier ) || 'usps' !== $shipment->carrier ) {
+            return new WP_Error( 'fst_easypost_not_usps', 'Only USPS packages are tracked through EasyPost.' );
+        }
+
         if ( ! FST_EasyPost::has_credentials() ) {
             return new WP_Error( 'fst_easypost_not_configured', 'EasyPost is not configured.' );
         }

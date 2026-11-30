@@ -234,7 +234,7 @@ class WC_Order {
 /**
  * Understands exactly what FST_Shipment and FST_Supplies need: insert /
  * update / delete by column => value, `SELECT * FROM t [WHERE a = x [AND
- * b = y]] [ORDER BY c ASC|DESC] [LIMIT n]`, and the stock sum `SELECT
+ * b = y | AND b != y]] [ORDER BY c ASC|DESC] [LIMIT n]`, and the stock sum `SELECT
  * supply_id, SUM(col) AS total FROM t WHERE supply_id > 0 GROUP BY
  * supply_id`. Any other query throws, so a test never passes on a query the
  * fake silently ignored. Text is compared without regard to letter case,
@@ -363,18 +363,30 @@ class FST_Test_WPDB {
         $this->queries[] = $sql;
 
         $where = array();
+        $not   = array(); // `column != value` conditions.
         foreach ( isset( $m[2] ) && '' !== $m[2] ? explode( ' AND ', $m[2] ) : array() as $condition ) {
-            if ( ! preg_match( '/^(\w+) = (\d+|\'(?:[^\'\\\\]|\\\\.)*\')$/', trim( $condition ), $c ) ) {
+            if ( ! preg_match( '/^(\w+) (=|!=) (\d+|\'(?:[^\'\\\\]|\\\\.)*\')$/', trim( $condition ), $c ) ) {
                 throw new Exception( 'FST_Test_WPDB cannot run: ' . $sql );
             }
-            $where[ $c[1] ] = "'" === $c[2][0] ? stripslashes( substr( $c[2], 1, -1 ) ) : (int) $c[2];
+            $value = "'" === $c[3][0] ? stripslashes( substr( $c[3], 1, -1 ) ) : (int) $c[3];
+            if ( '!=' === $c[2] ) {
+                $not[ $c[1] ] = $value;
+            } else {
+                $where[ $c[1] ] = $value;
+            }
         }
 
         $rows = array();
         foreach ( isset( $this->tables[ $m[1] ] ) ? $this->tables[ $m[1] ] : array() as $row ) {
-            if ( $this->matches( $row, $where ) ) {
-                $rows[] = $row;
+            if ( ! $this->matches( $row, $where ) ) {
+                continue;
             }
+            foreach ( $not as $column => $value ) {
+                if ( array_key_exists( $column, $row ) && 0 === strcasecmp( (string) $row[ $column ], (string) $value ) ) {
+                    continue 2;
+                }
+            }
+            $rows[] = $row;
         }
 
         if ( ! empty( $m[3] ) ) {

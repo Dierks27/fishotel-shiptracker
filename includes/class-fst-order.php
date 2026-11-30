@@ -621,7 +621,8 @@ class FST_Order {
      * }
      * @return array|WP_Error Normalised args — the four cost keys are always
      *                        present, null when absent or empty — or WP_Error
-     *                        with code `fst_missing_args`, `fst_invalid_ship_date`,
+     *                        with code `fst_missing_args`, `fst_invalid_carrier`
+     *                        (carrier usps_letter), `fst_invalid_ship_date`,
      *                        `fst_invalid_label_cost`, `fst_invalid_box_weight`
      *                        or `fst_invalid_box_dims`.
      */
@@ -650,6 +651,12 @@ class FST_Order {
         // so a literal "0" has always been rejected here. Keep it that way.
         if ( ! $order_id || empty( $tracking_number ) ) {
             return new WP_Error( 'fst_missing_args', 'Order ID and tracking number are required.' );
+        }
+
+        // A USPS letter is made in the "USPS Letter Tracking" box (it needs a
+        // serial, a barcode and a letter record), never by adding tracking.
+        if ( 'usps_letter' === strtolower( trim( $carrier ) ) ) { // FST_Shipment::LETTER_CARRIER; literal keeps this function free of the database class.
+            return new WP_Error( 'fst_invalid_carrier', 'A USPS letter cannot be added as tracking. Use "Print letter label" in the USPS Letter Tracking box on the order.' );
         }
 
         // Auto-detect carrier if needed (an empty carrier counts as auto).
@@ -1049,9 +1056,11 @@ class FST_Order {
      *                                     lists the item explicitly. Fulfillment items never match
      *                                     (coverage lives on the source orders).
      *     @type bool|null  $fully_shipped Every line item covered (regular orders); null for fulfillments.
-     *     @type array      $shipments     summarize_shipment() rows.
+     *     @type array      $shipments     summarize_shipment() rows — boxes only, never a USPS letter.
+     *     @type array      $letters       summarize_letter() rows: this order's own USPS letters
+     *                                     (stickers by mail). Not boxes: no cost, no line items.
      *     @type array      $source_orders Fulfillments only, one per source_order_ids entry:
-     *                                     { id, number, status, line_items[], fully_shipped, shipments[] }
+     *                                     { id, number, status, line_items[], fully_shipped, shipments[], letters[] }
      *                                     computed from that source's OWN rows. Empty for regular orders.
      *     @type array      $ship_mode     FST_Ship_Mode::describe(): mode (label | local | with_order),
      *                                     with_order_id, with_order_number, date, materials, materials_total.
@@ -1086,7 +1095,9 @@ class FST_Order {
                 }
                 // Direct rows only: the write side (add_tracking,
                 // is_order_fully_shipped) looks at rows owned by the source.
-                $source_rows     = (array) FST_Shipment::get_by_order( $source_id );
+                // Letters are listed apart: they are not boxes.
+                $source_all      = (array) FST_Shipment::get_by_order( $source_id );
+                $source_rows     = FST_Shipment::without_letters( $source_all );
                 $source_orders[] = array(
                     'id'            => $source->get_id(),
                     'number'        => (string) $source->get_order_number(),
@@ -1094,6 +1105,7 @@ class FST_Order {
                     'line_items'    => $this->describe_line_items( $source, $source_rows ),
                     'fully_shipped' => $this->is_order_fully_shipped( $source ),
                     'shipments'     => array_map( array( $this, 'summarize_shipment' ), $source_rows ),
+                    'letters'       => array_map( array( $this, 'summarize_letter' ), FST_Shipment::only_letters( $source_all ) ),
                 );
             }
         }
@@ -1122,6 +1134,7 @@ class FST_Order {
             'line_items'        => $line_items,
             'fully_shipped'     => $is_fulfillment ? null : $this->is_order_fully_shipped( $order ),
             'shipments'         => array_map( array( $this, 'summarize_shipment' ), (array) $shipments ),
+            'letters'           => array_map( array( $this, 'summarize_letter' ), $this->get_order_letters( $order_id ) ),
             'source_orders'     => $source_orders,
             'ship_mode'         => FST_Ship_Mode::describe( $order ),
             'weather_action'    => $weather_action,
@@ -1374,11 +1387,17 @@ class FST_Order {
      *
      * Public so the REST layer (describe_order_shipments) can reuse it.
      *
+     * USPS letters (carrier usps_letter) are never returned: they are not
+     * boxes. See get_order_letters().
+     *
      * @param int $order_id
      * @return array Shipment rows (stdClass) to display.
      */
     public function get_effective_shipments( $order_id ) {
-        $shipments = FST_Shipment::get_by_order( $order_id );
+        // USPS letters are not boxes: a sticker letter on a fulfillment
+        // order must not hide the combined box, and no box path should see
+        // one. Letters are read with get_order_letters().
+        $shipments = FST_Shipment::without_letters( FST_Shipment::get_by_order( $order_id ) );
 
         // Direct shipments win — short-circuit. Also short-circuits the kill
         // switch case implicitly: with the constant set, this stays at "direct
@@ -1415,7 +1434,7 @@ class FST_Order {
         $seen   = array();
         $unique = array();
         foreach ( $source_ids as $sid ) {
-            foreach ( FST_Shipment::get_by_order( $sid ) as $sh ) {
+            foreach ( FST_Shipment::without_letters( FST_Shipment::get_by_order( $sid ) ) as $sh ) {
                 // Dedupe by tracking number — fan-out creates one row per source
                 // sharing the same number; show one badge per physical shipment.
                 if ( in_array( $sh->tracking_number, $seen, true ) ) {
@@ -1427,6 +1446,49 @@ class FST_Order {
         }
 
         return $unique;
+    }
+
+    /**
+     * The USPS letters of one order (its own rows only), newest first.
+     *
+     * @param int $order_id
+     * @return array Shipment rows (stdClass) with carrier usps_letter.
+     */
+    public function get_order_letters( $order_id ) {
+        return FST_Shipment::only_letters( FST_Shipment::get_by_order( $order_id ) );
+    }
+
+    /**
+     * A letter for the REST answer: no box fields (a letter has no label
+     * cost, materials or order lines).
+     *
+     * @param object $row usps_letter shipment row.
+     * @return array {
+     *     id, order_id, tracking_number (the barcode digits), carrier, status,
+     *     status_label, status_detail, ship_date, last_checked, created_at,
+     *     and from the letter record (null when there is none): letter_id,
+     *     contents ('sticker', 'letter', …), state (active / resent), mailed_at.
+     * }
+     */
+    public function summarize_letter( $row ) {
+        $letter = class_exists( 'FST_Letters' ) ? FST_Letters::get_by_shipment( (int) $row->id ) : null;
+
+        return array(
+            'id'              => (int) $row->id,
+            'order_id'        => (int) $row->order_id,
+            'tracking_number' => $row->tracking_number,
+            'carrier'         => $row->carrier,
+            'status'          => $row->status,
+            'status_label'    => FST_Carrier::get_status_label( $row->status ),
+            'status_detail'   => isset( $row->status_detail ) ? $row->status_detail : '',
+            'ship_date'       => isset( $row->ship_date ) ? $row->ship_date : null,
+            'last_checked'    => isset( $row->last_checked ) ? $row->last_checked : null,
+            'created_at'      => isset( $row->created_at ) ? $row->created_at : null,
+            'letter_id'       => $letter ? (int) $letter->id : null,
+            'contents'        => $letter ? $letter->contents : null,
+            'state'           => $letter ? $letter->state : null,
+            'mailed_at'       => $letter ? $letter->mailed_at : null,
+        );
     }
 
     /**
@@ -1492,7 +1554,7 @@ class FST_Order {
      *     @type string|null $materials_total "4.21"
      *     @type string|null $total_cost      Label + materials; null while the label cost is not recorded.
      * }
-     * Error codes: fst_shipment_not_found, fst_no_cost_fields,
+     * Error codes: fst_shipment_not_found, fst_letter_not_box, fst_no_cost_fields,
      * fst_invalid_label_cost, fst_invalid_box_weight, fst_invalid_box_dims,
      * fst_invalid_materials, fst_unknown_supply, fst_cost_save_failed.
      */
@@ -1500,6 +1562,9 @@ class FST_Order {
         $shipment = FST_Shipment::get( absint( $shipment_id ) );
         if ( ! $shipment ) {
             return new WP_Error( 'fst_shipment_not_found', 'Shipment not found.' );
+        }
+        if ( FST_Shipment::is_letter( $shipment ) ) {
+            return new WP_Error( 'fst_letter_not_box', 'This is a USPS letter, not a box: it has no label cost or packing materials.' );
         }
 
         $fields = FST_Label_Cost::normalize_fields( $args, true );
@@ -1600,13 +1665,9 @@ class FST_Order {
 
             $allowed = FST_Ship_Mode::check( $normalized, array(
                 'order_id'      => $order_id,
-                // A stamped USPS letter (e.g. the sticker) is not "a label of its own".
-                'has_shipments' => ! empty( array_filter(
-                    $this->get_effective_shipments( $order_id ),
-                    static function ( $s ) {
-                        return FST_Shipment::LETTER_CARRIER !== $s->carrier;
-                    }
-                ) ),
+                // A stamped USPS letter (e.g. the sticker) is not "a label of
+                // its own": get_effective_shipments() leaves letters out.
+                'has_shipments' => ! empty( $this->get_effective_shipments( $order_id ) ),
                 'host_exists'   => $host instanceof WC_Order,
                 'host_mode'     => $host_state['mode'],
                 'has_riders'    => ! empty( FST_Ship_Mode::get_riders_of( $order_id ) ),
@@ -1780,6 +1841,11 @@ class FST_Order {
             wp_send_json_error( 'Shipment not found.' );
         }
 
+        // A letter is checked through IV-MTR, not the package carriers.
+        if ( FST_Shipment::is_letter( $shipment ) && ! ( class_exists( 'FST_IVMTR' ) && FST_IVMTR::is_ready() ) ) {
+            wp_send_json_error( 'Letter scans are off until IV-MTR passes "Test IV-MTR connection" (ShipTracker > Settings > Letters). Use "Mark mailed" in the USPS Letter Tracking box meanwhile.' );
+        }
+
         $tracker = new FST_Tracker();
         $result  = $tracker->poll_shipment( $shipment );
 
@@ -1938,7 +2004,8 @@ class FST_Order {
      * Output tracking status for orders list column.
      */
     private function output_tracking_column( $order_id ) {
-        $shipments = $this->get_effective_shipments( $order_id );
+        // The boxes, then this order's own USPS letters (a badge each).
+        $shipments = array_merge( $this->get_effective_shipments( $order_id ), $this->get_order_letters( $order_id ) );
 
         if ( empty( $shipments ) ) {
             echo '<span class="fst-no-tracking">&mdash;</span>';

@@ -51,6 +51,41 @@ class FST_Shipment {
     const LETTER_CARRIER = 'usps_letter';
 
     /**
+     * Is this row a USPS letter? A letter is not a box: it has no order
+     * lines, no label cost and no materials, and never counts as shipping
+     * any item of the order.
+     *
+     * @param object|array|null $row Shipment row.
+     * @return bool
+     */
+    public static function is_letter( $row ) {
+        $row = is_object( $row ) ? (array) $row : $row;
+        return is_array( $row ) && isset( $row['carrier'] ) && self::LETTER_CARRIER === strtolower( trim( (string) $row['carrier'] ) );
+    }
+
+    /**
+     * The rows that are boxes (letters left out), keys renumbered.
+     *
+     * @param array $rows Shipment rows.
+     * @return array
+     */
+    public static function without_letters( $rows ) {
+        return array_values( array_filter( (array) $rows, static function ( $row ) {
+            return ! self::is_letter( $row );
+        } ) );
+    }
+
+    /**
+     * The rows that are letters, keys renumbered.
+     *
+     * @param array $rows Shipment rows.
+     * @return array
+     */
+    public static function only_letters( $rows ) {
+        return array_values( array_filter( (array) $rows, array( __CLASS__, 'is_letter' ) ) );
+    }
+
+    /**
      * Get shipments for an order.
      *
      * @param int $order_id
@@ -258,6 +293,22 @@ class FST_Shipment {
 
         $deleted = false !== $wpdb->delete( self::table(), array( 'id' => $id ), array( '%d' ) );
 
+        if ( $deleted && $removed && self::is_letter( $removed ) ) {
+            // A letter's own record goes with its shipment row: voided, so
+            // it is not left "active" pointing at nothing and the order can
+            // get a new letter. Its serial stays used (never reissued
+            // within 45 days).
+            $wpdb->update(
+                $wpdb->prefix . 'fst_letters',
+                array( 'state' => 'voided', 'flag' => '', 'updated_at' => current_time( 'mysql' ) ),
+                array( 'shipment_id' => (int) $id )
+            );
+            if ( class_exists( 'FST_Letters' ) ) {
+                FST_Letters::log( sprintf( 'Letter shipment %d removed (order %d): its letter is voided.', (int) $id, (int) $removed->order_id ), 'notice' );
+            }
+            return $deleted;
+        }
+
         if ( $deleted && $removed ) {
             self::rehome_box_cost( $removed );
 
@@ -373,7 +424,7 @@ class FST_Shipment {
 
         $boxes = array();
         foreach ( $order_ids as $order_id ) {
-            foreach ( self::get_by_order( $order_id ) as $row ) {
+            foreach ( self::without_letters( self::get_by_order( $order_id ) ) as $row ) {
                 $key = FST_Label_Cost::box_key( $row->tracking_number );
                 if ( isset( $boxes[ $key ] ) && $boxes[ $key ]['shipment_id'] < (int) $row->id ) {
                     continue;
@@ -620,6 +671,23 @@ class FST_Shipment {
 
         $result = $wpdb->insert( self::events_table(), $data, array( '%d', '%s', '%s', '%s', '%s', '%s', '%s' ) );
         return false === $result ? false : $wpdb->insert_id;
+    }
+
+    /**
+     * Events as the public /fst/v1/track answer shows them: no raw_data
+     * (for a letter that is the raw USPS scan record).
+     *
+     * @param array $events get_events() rows.
+     * @return array[] { id, shipment_id, status, description, location, event_time, created_at }
+     */
+    public static function public_events( $events ) {
+        $out = array();
+        foreach ( (array) $events as $event ) {
+            $event = (array) $event;
+            unset( $event['raw_data'] );
+            $out[] = $event;
+        }
+        return $out;
     }
 
     /**
