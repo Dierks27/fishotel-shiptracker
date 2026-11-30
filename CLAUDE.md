@@ -251,9 +251,17 @@ Kill switches (both default to ON):
 1. On the order, the **USPS Letter Tracking** box appears. It's at the top for orders with `_fishotel_sticker_mail_letter`. Click **Print letter label**. This validates the address, assigns a serial, builds the IMb, creates a `usps_letter` shipment (Label Created) and opens the printable label.
 2. Print at 100% / actual size, stick the label on a #10 envelope, add a Forever stamp. The barcode is tracking only; the stamp pays postage.
 3. Click **Mark mailed** to set In Transit and send "Your sticker is on its way!". The first IV-MTR scan also marks the letter mailed automatically.
-4. Reprinting reuses the same IMb. **Void & regenerate** issues a new serial and logs it.
-5. IV-MTR scans move the letter to At local post office (Out for Delivery), then **Likely Delivered**. Letters have no delivery scan, so they are never marked "Delivered".
-6. Admin notices show letters with no scans after 5 days, and letters 14 days out with no delivery-type scan (with a one-click **Resend**).
+4. Reprinting reuses the same IMb. **Void & regenerate** (only before it is mailed) issues a new serial and logs it.
+5. IV-MTR scans move the letter to At local post office (Out for Delivery), then **Likely Delivered** (at once on opcode 517). A PARS scan (forwarded / returned) sets Exception. Each scan is read by its opcode first; only an opcode not on the list falls back to its mail phase. Letters have no delivery scan, so they are never marked "Delivered".
+6. Admin notices show letters with no scans after 5 days, and letters 14 days out with no delivery-type scan (with a one-click **Resend**) — only while IV-MTR is verified and has been asked about the letter.
+
+Only machinable letters get scans (plain #10, flat, bendable, no stiffener, address along the long side); the Letters tab says so.
+
+**A letter is not a box.** `FST_Order::get_effective_shipments()` and `FST_Shipment::get_order_boxes()` leave `usps_letter` rows out (use `FST_Order::get_order_letters()` / `FST_Shipment::only_letters()` for them); `GET /order/{id}/shipments` lists them under `letters[]` (and `source_orders[].letters[]`), never `shipments[]`; `set_label_cost()` refuses them (`fst_letter_not_box`); add-tracking refuses `usps_letter` (`fst_invalid_carrier`); only `usps` is ever promoted to EasyPost; `FST_Shipment::delete()` on a letter row voids its letter. The plugin's own Shipment Tracking box shows boxes only; the orders-list Tracking column still shows a letter's badge.
+
+**Upgrade on live:** DB 1.4.0 → 1.5.0 runs in `FST_Activator::maybe_update()` on the first page load of the new code — no activation (never press Activate on a site with EasyPost keys: activation queues an EasyPost backfill). It adds `wp_fst_letters` (dbDelta) and seeds `fst_letter_serial` with `INSERT IGNORE` (`FST_Letters::seed_serial_counter()`), calls no carrier, and is safe to run twice.
+
+**Privacy:** Tools → Erase Personal Data blanks `wp_fst_letters.recipient` for the e-mail's orders (`FST_Letters::privacy_erase()`); logs name order ids, not e-mail addresses; the IV-MTR password and refresh token are stored encrypted (`enc1:`), and not at all when PHP has no OpenSSL.
 
 Logs: WooCommerce > Status > Logs, source `shiptracker-letters`.
 
@@ -417,6 +425,8 @@ fishotel-shiptracker/
     ├── bootstrap.php                # Stubs, in-memory $wpdb and WC_Order double for the tests
     ├── letters-bootstrap.php        # Stubs + mysqli $wpdb shim for the letter tests
     ├── letters-imb-test.php         # IMb encoder vs USPS-B-3200 test vectors; SVG bars within spec
+    ├── letters-not-a-box-test.php   # Letters left out of boxes, costs, REST shipments[], add-tracking and EasyPost; remove voids
+    ├── letters-fixes-test.php       # Flags gate, opcode order, IV-MTR probe, serial seeding, secrets, privacy, quiet zone
     ├── letters-logic-test.php       # IV-MTR scans → statuses, likely delivered, Addresses API parsing, MID/STID rules
     ├── letters-serial-mysql.php     # By hand, scratch MySQL: 1,000 concurrent serials unique, wrap, 45-day skip, reset
     ├── letters-e2e-wp.php           # By hand, throwaway WP + WooCommerce (wp eval-file): full letter lifecycle, USPS mocked
