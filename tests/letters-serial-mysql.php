@@ -6,7 +6,8 @@
  *   FST_TEST_DB_PASS=p FST_TEST_DB_NAME=scratch_db php tests/letters-serial-mysql.php
  *
  * Drops and recreates wp_options + wp_fst_letters in that database, so
- * point it at a scratch database, never a live site.
+ * point it at an empty scratch database. It refuses to run against any
+ * database that has other tables or a WordPress site's options.
  *
  * Forks 20 processes that each run the real FST_Letters::allocate_unique_serial()
  * 50 times (1,000 "Print label" clicks at once), then checks every serial is unique.
@@ -24,7 +25,31 @@ if ( ! getenv( 'FST_TEST_DB_NAME' ) ) {
     exit( 2 );
 }
 
+/**
+ * Refuse to touch any database that is not an empty scratch one: this test
+ * DROPS wp_options. Allowed: a database with no tables, or only the two
+ * tables this test makes. Anything else (a wp_posts table, a site URL in
+ * wp_options, any other table) stops the test before anything is dropped.
+ */
+function fst_scratch_db_or_exit( FST_Test_WPDB $db ) {
+    $tables = array();
+    foreach ( $db->get_results( 'SHOW TABLES' ) as $row ) {
+        $row      = array_values( (array) $row );
+        $tables[] = (string) $row[0];
+    }
+    $other = array_diff( $tables, array( 'wp_options', 'wp_fst_letters' ) );
+    if ( $other ) {
+        fwrite( STDERR, 'Refusing: database ' . getenv( 'FST_TEST_DB_NAME' ) . ' has other tables (' . implode( ', ', array_slice( $other, 0, 5 ) ) . "). Use an empty scratch database.\n" );
+        exit( 2 );
+    }
+    if ( in_array( 'wp_options', $tables, true ) && $db->get_var( "SELECT COUNT(*) FROM wp_options WHERE option_name IN ('siteurl','home','active_plugins')" ) ) {
+        fwrite( STDERR, "Refusing: wp_options here belongs to a WordPress site. Use an empty scratch database.\n" );
+        exit( 2 );
+    }
+}
+
 $setup = new FST_Test_WPDB();
+fst_scratch_db_or_exit( $setup );
 $setup->query( 'DROP TABLE IF EXISTS wp_options' );
 $setup->query( 'DROP TABLE IF EXISTS wp_fst_letters' );
 // Same shape as WordPress core's wp_options.

@@ -13,7 +13,16 @@
  * Letters get no delivery scan, so this never returns 'delivered'.
  *
  * Opcodes: IV-MTR Operation Codes List v11.2 (PostalPro, 11/12/2026).
- * Each scan is classified by its IV-MTR mail_phase first, then by opcode.
+ * Each scan is classified by its opcode first (owner overrides, then the
+ * built-in table), and only an opcode the table does not know falls back
+ * to its IV-MTR mail_phase text. USPS sends coarse phase text such as
+ * "Phase 2 - Destination Processing" even on a DPS sort (opcode 898), so
+ * the phase alone would keep such a letter from ever reaching "likely
+ * delivered".
+ *
+ *   PARS scans (address change forward / return to sender / intercept) →
+ *   exception, for the shop to look at. Opcode 517 (logical delivery,
+ *   only with eDoc) → likely delivered at once.
  *
  * @package FisHotel_ShipTracker
  */
@@ -31,6 +40,7 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
         'origin'      => 1,
         'destination' => 2,
         'final'       => 3,
+        'redirect'    => 4, // PARS: being forwarded or returned. Wins over everything.
     );
 
     /**
@@ -50,9 +60,20 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
         // Phase 3 — incoming secondary / box section / DPS (stop-the-clock).
         '896' => 'final', '826' => 'final', '266' => 'final', '296' => 'final', '897' => 'final',
         '918' => 'final', '919' => 'final', '912' => 'final', '913' => 'final', '898' => 'final', '899' => 'final',
-        // Phase 4 — piece out for delivery (IMDAS).
-        '872' => 'final',
+        // Phase 4 — piece out for delivery (IMDAS); 517 logical delivery event (eDoc only).
+        '872' => 'final', '517' => 'final',
+        // PARS letter processing — change-of-address forward, return to
+        // sender, intercept (Operation Codes List v11.2). 066/067 in this
+        // range are cancellations and stay above.
+        '037' => 'redirect', '052' => 'redirect', '058' => 'redirect', '059' => 'redirect',
+        '086' => 'redirect', '087' => 'redirect', '088' => 'redirect', '089' => 'redirect',
+        '090' => 'redirect', '091' => 'redirect', '092' => 'redirect', '093' => 'redirect',
+        '094' => 'redirect', '095' => 'redirect', '096' => 'redirect', '097' => 'redirect',
+        '098' => 'redirect', '099' => 'redirect',
     );
+
+    /** Logical delivery event: USPS's own "delivered" estimate (no physical scan). */
+    const LOGICAL_DELIVERY = '517';
 
     public function has_credentials() {
         return FST_IVMTR::is_ready();
@@ -116,9 +137,11 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
 
         $best      = 'ignore';
         $last_time = 0;
+        $logical   = false;
 
         foreach ( $scans as $scan ) {
-            $stage = self::classify( $scan['opcode'], $scan['mail_phase'] );
+            $stage   = self::classify( $scan['opcode'], $scan['mail_phase'] );
+            $logical = $logical || self::LOGICAL_DELIVERY === $scan['opcode'];
 
             if ( self::STAGE_RANK[ $stage ] > self::STAGE_RANK[ $best ] ) {
                 $best = $stage;
@@ -138,9 +161,13 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
         $result['events'] = array_reverse( $result['events'] );
 
         switch ( $best ) {
+            case 'redirect':
+                $result['status']        = 'exception';
+                $result['status_detail'] = 'USPS is forwarding this letter to a new address or returning it to us';
+                break;
             case 'final':
                 $silent_hours = ( $now - $last_time ) / HOUR_IN_SECONDS;
-                if ( $silent_hours >= max( 1, (int) $ld_hours ) ) {
+                if ( $logical || $silent_hours >= max( 1, (int) $ld_hours ) ) {
                     $result['status']        = 'likely_delivered';
                     $result['status_detail'] = 'Sorted for the carrier route; no scans since. Should be in the mailbox.';
                 } else {
@@ -166,16 +193,20 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
     }
 
     /**
-     * Stage for one scan. Overrides → mail phase → built-in opcode table.
+     * Stage for one scan. Overrides → built-in opcode table → mail phase.
      *
      * @param string $opcode
      * @param string $mail_phase e.g. "Phase 2 - Destination Processing"
-     * @return string origin|destination|final|ignore
+     * @return string origin|destination|final|redirect|ignore
      */
     public static function classify( $opcode, $mail_phase = '' ) {
         $overrides = self::overrides();
         if ( isset( $overrides[ $opcode ] ) ) {
             return $overrides[ $opcode ];
+        }
+
+        if ( isset( self::OPCODES[ $opcode ] ) ) {
+            return self::OPCODES[ $opcode ];
         }
 
         if ( preg_match( '/phase\s*(\d)/i', (string) $mail_phase, $m ) ) {
@@ -189,10 +220,6 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
                 case 4:
                     return 'final';
             }
-        }
-
-        if ( isset( self::OPCODES[ $opcode ] ) ) {
-            return self::OPCODES[ $opcode ];
         }
 
         if ( function_exists( 'wc_get_logger' ) && '' !== $opcode ) {
@@ -214,7 +241,7 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
         $cached_text = $text;
         $cache       = array();
         foreach ( preg_split( '/\R/', $text ) as $line ) {
-            if ( preg_match( '/^\s*(\d{1,3})\s*[=:]\s*(origin|destination|final|ignore)\s*$/i', $line, $m ) ) {
+            if ( preg_match( '/^\s*(\d{1,3})\s*[=:]\s*(origin|destination|final|redirect|ignore)\s*$/i', $line, $m ) ) {
                 $cache[ str_pad( $m[1], 3, '0', STR_PAD_LEFT ) ] = strtolower( $m[2] );
             }
         }
@@ -226,9 +253,10 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
             'origin'      => 'in_transit',
             'destination' => 'out_for_delivery',
             'final'       => 'out_for_delivery',
+            'redirect'    => 'exception',
             'ignore'      => 'in_transit',
         );
-        return $map[ $stage ];
+        return isset( $map[ $stage ] ) ? $map[ $stage ] : 'in_transit';
     }
 
     private static function describe( $scan, $stage ) {
@@ -236,11 +264,15 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
             'origin'      => 'Processed at origin facility',
             'destination' => 'Processed at destination facility',
             'final'       => 'Sorted for carrier route',
+            'redirect'    => 'Forwarded or returned by USPS',
             'ignore'      => 'Scanned by USPS',
         );
         if ( '872' === $scan['opcode'] ) {
             return 'Out for delivery';
         }
-        return $labels[ $stage ];
+        if ( self::LOGICAL_DELIVERY === $scan['opcode'] ) {
+            return 'Delivery recorded by USPS (estimate, no delivery scan)';
+        }
+        return isset( $labels[ $stage ] ) ? $labels[ $stage ] : $labels['ignore'];
     }
 }

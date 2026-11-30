@@ -19,6 +19,7 @@ class FST_Activator {
         }
 
         self::create_tables();
+        self::seed_letter_serial();
         self::set_default_options();
         self::schedule_events();
 
@@ -52,8 +53,16 @@ class FST_Activator {
             // wp_fst_letters; seed the IMb serial counter as a non-autoloaded
             // option (FST_Letters::next_serial() increments it atomically and
             // must never read it from the alloptions cache).
+            //
+            // This is the path a live site takes: an already-active plugin
+            // whose files are replaced ("Replace current with uploaded" or
+            // an update) never runs activate(), so everything DB 1.5.0 needs
+            // is made here, on the first page load of the new code. It only
+            // adds (dbDelta, INSERT IGNORE) and is safe to run twice. It
+            // calls no carrier and no EasyPost: the one-shot EasyPost
+            // backfill above is only for sites coming from before DB 1.1.0.
             if ( version_compare( $current_version, '1.5.0', '<' ) ) {
-                add_option( 'fst_letter_serial', '0', '', 'no' );
+                self::seed_letter_serial();
             }
 
             update_option( 'fst_db_version', FST_DB_VERSION );
@@ -65,6 +74,18 @@ class FST_Activator {
         if ( $polling < 300 ) {
             update_option( 'fst_polling_interval', 3600 );
         }
+    }
+
+    /**
+     * The USPS letter serial counter row, made once with INSERT IGNORE
+     * (FST_Letters::seed_serial_counter()). activate() runs before the
+     * plugin's other files are loaded, so the class is loaded here.
+     */
+    private static function seed_letter_serial() {
+        if ( ! class_exists( 'FST_Letters' ) ) {
+            require_once FST_PLUGIN_DIR . 'includes/letters/class-fst-letters.php';
+        }
+        FST_Letters::seed_serial_counter();
     }
 
     /**

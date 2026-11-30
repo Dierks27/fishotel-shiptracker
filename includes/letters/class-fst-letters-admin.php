@@ -129,7 +129,7 @@ class FST_Letters_Admin {
                     <?php endif; ?>
                     <?php if ( $letter->flag && ! $letter->flag_dismissed ) : ?>
                         <div style="font-size:12px;color:#b32d2e;margin-top:4px;font-weight:600;">
-                            <?php echo 'stale' === $letter->flag ? esc_html__( 'No delivery scan after 14+ days', 'fishotel-shiptracker' ) : esc_html__( 'No USPS scans yet', 'fishotel-shiptracker' ); ?>
+                            <?php echo 'stale' === $letter->flag ? esc_html( sprintf( __( 'No delivery scan after %d+ days', 'fishotel-shiptracker' ), (int) FST_Letters::setting( 'stale_days' ) ) ) : esc_html__( 'No USPS scans yet', 'fishotel-shiptracker' ); ?>
                         </div>
                     <?php endif; ?>
 
@@ -555,7 +555,19 @@ class FST_Letters_Admin {
                 <li><?php esc_html_e( 'Look up the Service Type ID (STID) for single-piece First-Class Mail with IV-MTR tracking and no ACS in the current USPS STID table on PostalPro, and enter it below.', 'fishotel-shiptracker' ); ?></li>
                 <li><?php esc_html_e( 'In the BCG, add the Informed Visibility (IV-MTR) service for that MID and set up data access as described in the IV-MTR section below.', 'fishotel-shiptracker' ); ?></li>
                 <li><?php esc_html_e( 'Postage is a normal Forever stamp. The barcode only tracks the letter. It does not pay postage.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Mail 2 or 3 test letters to yourself first. Only tell customers their sticker is tracked once your test letters show scans here.', 'fishotel-shiptracker' ); ?></li>
             </ol>
+        </div>
+
+        <div class="notice notice-warning inline" id="fst-letter-machinable" style="margin:12px 0;padding:10px 14px;">
+            <p style="margin-top:0;"><strong><?php esc_html_e( 'Only letters the USPS machines can sort get scans', 'fishotel-shiptracker' ); ?></strong></p>
+            <p><?php esc_html_e( 'USPS sorting machines read the barcode. A letter that cannot go through the machines is sorted by hand: it gets no scans, so ShipTracker never hears about it, and it needs extra postage (the "nonmachinable" surcharge).', 'fishotel-shiptracker' ); ?></p>
+            <ul style="list-style:disc;margin-left:1.5em;margin-bottom:0;">
+                <li><?php esc_html_e( 'Use a plain #10 envelope (about 9.5 × 4.1 inches). Keep it flat and bendable, with the same thickness all over.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'No cardboard stiffener, no thick or lumpy pack of stickers, no clasp, button or string.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Put the label so the address reads along the long side of the envelope (the 4×6 landscape label does this).', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Letters never get a "delivered" scan. "Likely delivered" is ShipTracker\'s estimate from the last sorting scan.', 'fishotel-shiptracker' ); ?></li>
+            </ul>
         </div>
 
         <h3><?php esc_html_e( 'Barcode (IMb)', 'fishotel-shiptracker' ); ?></h3>

@@ -13,14 +13,14 @@ require_once __DIR__ . '/../includes/carriers/class-fst-carrier-usps-letter.php'
 require_once __DIR__ . '/../includes/letters/class-fst-ivmtr.php';
 require_once __DIR__ . '/../includes/letters/class-fst-letter-address.php';
 
-function scan( $time, $opcode, $phase = '', $city = 'MINNEAPOLIS', $state = 'MN' ) {
+function scan( $time, $opcode, $phase = '', $city = 'ANYTOWN', $state = 'MN' ) {
     return array(
         'scan_date_time'      => $time,
         'scan_event_code'     => $opcode,
         'mail_phase'          => $phase,
         'scan_facility_city'  => $city,
         'scan_facility_state' => $state,
-        'scan_facility_zip'   => '55401',
+        'scan_facility_zip'   => '55550',
     );
 }
 
@@ -39,12 +39,12 @@ fst_assert( true === FST_Letters::validate_barcode_settings(), 'MID + STID + def
 fst_assert( 6 === FST_Letters::serial_length(), '9-digit MID → 6-digit serial' );
 
 // A full 31-digit IMb built from settings encodes.
-$bars = FST_IMb::encode( '00310901234567000123', '55316123456' );
+$bars = FST_IMb::encode( '00310901234567000123', '55555123456' );
 fst_assert( 65 === strlen( $bars ) && strspn( $bars, 'FADT' ) === 65, 'real-shaped 31-digit IMb encodes to 65 bars' );
 
 // --- IV-MTR normalization (toolkit sample shape) ---------------------------
 $data = array(
-    'imb'   => '0031090123456700012355316123456',
+    'imb'   => '0031090123456700012355555123456',
     'scans' => array(
         scan( '2026-11-20T21:10:00', '895', 'Phase 2 - Destination Processing' ),
         scan( '2026-11-19T18:02:11', '891', 'Phase 1a - Origin Processing' ),
@@ -55,7 +55,7 @@ $scans = FST_IVMTR::normalize_scans( $data );
 fst_assert( 3 === count( $scans ), 'three scans normalized' );
 fst_assert( '2026-11-19 16:40:00' === $scans[0]['event_time'], 'scans sorted oldest first, T removed' );
 fst_assert( '015' === $scans[0]['opcode'], 'opcode zero-padded to 3 digits' );
-fst_assert( 'MINNEAPOLIS, MN' === $scans[0]['location'], 'location built from facility city/state' );
+fst_assert( 'ANYTOWN, MN' === $scans[0]['location'], 'location built from facility city/state' );
 fst_assert( array() === FST_IVMTR::normalize_scans( array( 'scans' => array( array( 'scan_event_code' => '891' ) ) ) ), 'scan without a timestamp skipped' );
 
 // --- Classification ----------------------------------------------------------
@@ -63,7 +63,7 @@ fst_assert( 'origin' === FST_Carrier_USPS_Letter::classify( '015' ), 'opcode 015
 fst_assert( 'destination' === FST_Carrier_USPS_Letter::classify( '895' ), 'opcode 895 = destination' );
 fst_assert( 'final' === FST_Carrier_USPS_Letter::classify( '919' ), 'opcode 919 (DPS 2nd pass) = final' );
 fst_assert( 'final' === FST_Carrier_USPS_Letter::classify( '123', 'Phase 3c - Destination Sequenced Carrier Sortation' ), 'mail phase 3 wins for unknown opcode' );
-fst_assert( 'origin' === FST_Carrier_USPS_Letter::classify( '895', 'Phase 1 - Origin Processing' ), 'mail phase takes priority over opcode table' );
+fst_assert( 'destination' === FST_Carrier_USPS_Letter::classify( '895', 'Phase 1 - Origin Processing' ), 'opcode table takes priority over the mail phase (24 Nov review)' );
 fst_assert( 'ignore' === FST_Carrier_USPS_Letter::classify( '999' ), 'unknown opcode without phase ignored' );
 
 // --- interpret(): status mapping -----------------------------------------------
@@ -108,32 +108,32 @@ update_option( 'fst_letter_settings', array( 'mid' => '901234567', 'stid' => '31
 fst_assert( 'ignore' === FST_Carrier_USPS_Letter::classify( '999' ), 'clearing overrides takes effect' );
 
 // --- Addresses API v3 parsing ------------------------------------------------
-$orig = array( 'name' => 'Jeff Test', 'company' => '', 'address1' => '123 main st', 'address2' => '', 'city' => 'champlin', 'state' => 'MN', 'zip' => '55316', 'country' => 'US' );
+$orig = array( 'name' => 'Robin Example', 'company' => '', 'address1' => '123 main st', 'address2' => '', 'city' => 'sampleton', 'state' => 'MN', 'zip' => '55555', 'country' => 'US' );
 $ok = FST_Letter_Address::parse_response( array(
     'firm'           => null,
-    'address'        => array( 'streetAddress' => '123 MAIN ST', 'city' => 'CHAMPLIN', 'state' => 'MN', 'ZIPCode' => '55316', 'ZIPPlus4' => '1234' ),
+    'address'        => array( 'streetAddress' => '123 MAIN ST', 'city' => 'SAMPLETON', 'state' => 'MN', 'ZIPCode' => '55555', 'ZIPPlus4' => '1234' ),
     'additionalInfo' => array( 'deliveryPoint' => '23', 'carrierRoute' => 'C001', 'DPVConfirmation' => 'Y' ),
 ), $orig );
 fst_assert( 'validated' === $ok['status'], 'DPV Y → validated' );
-fst_assert( '55316123423' === $ok['routing_code'], '11-digit routing code = ZIP5 + ZIP4 + DP' );
-fst_assert( '55316-1234' === $ok['address']['zip'] && '123 MAIN ST' === $ok['address']['address1'], 'standardized address used on label' );
+fst_assert( '55555123423' === $ok['routing_code'], '11-digit routing code = ZIP5 + ZIP4 + DP' );
+fst_assert( '55555-1234' === $ok['address']['zip'] && '123 MAIN ST' === $ok['address']['address1'], 'standardized address used on label' );
 
 $d = FST_Letter_Address::parse_response( array(
-    'address'        => array( 'streetAddress' => '1 APT BLDG', 'city' => 'CHAMPLIN', 'state' => 'MN', 'ZIPCode' => '55316', 'ZIPPlus4' => '9999' ),
+    'address'        => array( 'streetAddress' => '1 APT BLDG', 'city' => 'SAMPLETON', 'state' => 'MN', 'ZIPCode' => '55555', 'ZIPPlus4' => '9999' ),
     'additionalInfo' => array( 'deliveryPoint' => '01', 'DPVConfirmation' => 'D' ),
 ), $orig );
 fst_assert( 'partial' === $d['status'] && 11 === strlen( $d['routing_code'] ), 'DPV D → partial with warning, still 11 digits' );
 fst_assert( false !== strpos( $d['message'], 'apartment' ), 'DPV D message mentions missing apartment' );
 
 $n = FST_Letter_Address::parse_response( array(
-    'address'        => array( 'streetAddress' => '1 X', 'city' => 'CHAMPLIN', 'state' => 'MN', 'ZIPCode' => '55316', 'ZIPPlus4' => null ),
+    'address'        => array( 'streetAddress' => '1 X', 'city' => 'SAMPLETON', 'state' => 'MN', 'ZIPCode' => '55555', 'ZIPPlus4' => null ),
     'additionalInfo' => array( 'DPVConfirmation' => 'N' ),
 ), $orig );
-fst_assert( 'partial' === $n['status'] && '55316' === $n['routing_code'], 'no ZIP+4 → 5-digit routing, flagged' );
+fst_assert( 'partial' === $n['status'] && '55555' === $n['routing_code'], 'no ZIP+4 → 5-digit routing, flagged' );
 
 // Bad address path (no API call possible): still printable with a 5-digit code.
-$bad = FST_Letter_Address::validate( array( 'name' => 'X', 'company' => '', 'address1' => '', 'address2' => '', 'city' => '', 'state' => '', 'zip' => '55316-12', 'country' => 'US' ) );
-fst_assert( 'unvalidated' === $bad['status'] && '55316' === $bad['routing_code'] && '' !== $bad['message'], 'incomplete address → unvalidated, 5-digit routing, warning' );
+$bad = FST_Letter_Address::validate( array( 'name' => 'X', 'company' => '', 'address1' => '', 'address2' => '', 'city' => '', 'state' => '', 'zip' => '55555-12', 'country' => 'US' ) );
+fst_assert( 'unvalidated' === $bad['status'] && '55555' === $bad['routing_code'] && '' !== $bad['message'], 'incomplete address → unvalidated, 5-digit routing, warning' );
 fst_assert( 65 === strlen( FST_IMb::encode( '00310901234567000124', $bad['routing_code'] ) ), 'unvalidated address still produces a printable barcode' );
 
 // --- Credential encryption ---------------------------------------------------

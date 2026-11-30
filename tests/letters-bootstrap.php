@@ -69,8 +69,15 @@ function add_option( $name, $value = '', $deprecated = '', $autoload = 'yes' ) {
     global $wpdb;
     if ( $wpdb instanceof FST_Test_WPDB ) {
         $v = is_scalar( $value ) ? (string) $value : serialize( $value );
-        // INSERT IGNORE on the unique option_name — atomic like WordPress's add_option.
-        return 1 === $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)", $name, $v, $autoload ) );
+        // As WordPress's add_option() does it: a look first, then an UPSERT
+        // (INSERT … ON DUPLICATE KEY UPDATE). Not atomic — two callers that
+        // both find the option missing both write, the second one wins. This
+        // is why the letter serial counter is seeded with INSERT IGNORE.
+        if ( false !== get_option( $name ) ) {
+            return false;
+        }
+        $wpdb->query( $wpdb->prepare( "INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_name = VALUES(option_name), option_value = VALUES(option_value), autoload = VALUES(autoload)", $name, $v, $autoload ) );
+        return true;
     }
     if ( array_key_exists( $name, $GLOBALS['fst_test_options'] ) ) {
         return false;

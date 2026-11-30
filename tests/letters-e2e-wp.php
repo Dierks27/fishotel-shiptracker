@@ -3,12 +3,22 @@
  * End-to-end letter lifecycle on a real WordPress + WooCommerce install,
  * with every USPS HTTP call mocked and outgoing mail captured.
  *
- * THROWAWAY SITES ONLY — creates orders and changes ShipTracker settings.
+ * THROWAWAY SITES ONLY — creates orders and overwrites ShipTracker
+ * settings (USPS keys, letter settings, status actions) and never puts them
+ * back. It refuses to run unless the site is marked as a throwaway: put
+ *   define( 'FST_E2E_THROWAWAY', true );
+ * in the throwaway site's wp-config.php, then
  *   wp eval-file wp-content/plugins/fishotel-shiptracker/tests/letters-e2e-wp.php
+ * (The install zip never contains tests/: see .gitattributes.)
+ *
+ * Every name, address and number below is invented.
  */
 
 if ( ! defined( 'ABSPATH' ) || 'cli' !== PHP_SAPI || ! defined( 'WP_CLI' ) ) {
     exit( "Run with wp eval-file.\n" );
+}
+if ( ! defined( 'FST_E2E_THROWAWAY' ) || true !== FST_E2E_THROWAWAY ) {
+    exit( "Refusing: this test overwrites ShipTracker settings. Only on a throwaway site with define( 'FST_E2E_THROWAWAY', true ); in wp-config.php.\n" );
 }
 
 $GLOBALS['e2e_fail'] = 0;
@@ -41,8 +51,8 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
         }
         return $json( 200, array(
             'firm'           => null,
-            'address'        => array( 'streetAddress' => '11955 CHAMPLIN DR', 'secondaryAddress' => '', 'city' => 'CHAMPLIN', 'state' => 'MN', 'ZIPCode' => '55316', 'ZIPPlus4' => '2340' ),
-            'additionalInfo' => array( 'deliveryPoint' => '55', 'carrierRoute' => 'C012', 'DPVConfirmation' => 'Y' ),
+            'address'        => array( 'streetAddress' => '742 EXAMPLE AVE', 'secondaryAddress' => '', 'city' => 'SAMPLETON', 'state' => 'MN', 'ZIPCode' => '55555', 'ZIPPlus4' => '0123' ),
+            'additionalInfo' => array( 'deliveryPoint' => '45', 'carrierRoute' => 'C012', 'DPVConfirmation' => 'Y' ),
         ) );
     }
     if ( false !== strpos( $url, 'services.usps.com/oauth/' ) ) {
@@ -55,12 +65,14 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
     if ( false !== strpos( $url, 'iv.usps.com/ivws_api/informedvisapi/api/mt/get/piece/imb/' ) ) {
         $imb = basename( $url );
         if ( empty( $GLOBALS['e2e_scans'][ $imb ] ) ) {
-            return $json( 404, array( 'message' => 'Not found', 'data' => null ) );
+            // No piece yet: 200 with no data and no message. (A 404 means the
+            // API was not found, and is an error since the 24 Nov review.)
+            return $json( 200, array( 'message' => null, 'data' => null ) );
         }
         return $json( 200, array( 'message' => null, 'data' => array( 'imb' => $imb, 'mail_shape' => 'Letter', 'scans' => $GLOBALS['e2e_scans'][ $imb ] ) ) );
     }
     return new WP_Error( 'e2e_blocked', 'Unexpected HTTP in test: ' . $url );
-}, 10, 3 );
+}, PHP_INT_MAX, 3 ); // Last, so a site guard that blocks HTTP does not answer first.
 
 add_filter( 'pre_wp_mail', function ( $null, $atts ) {
     $GLOBALS['e2e_mail'][] = $atts;
@@ -82,9 +94,9 @@ function e2e_scan( $when, $opcode, $phase ) {
         'scan_date_time'      => gmdate( 'Y-m-d\TH:i:s', $when ),
         'scan_event_code'     => $opcode,
         'mail_phase'          => $phase,
-        'scan_facility_city'  => 'MINNEAPOLIS',
+        'scan_facility_city'  => 'ANYTOWN',
         'scan_facility_state' => 'MN',
-        'scan_facility_zip'   => '55401',
+        'scan_facility_zip'   => '55550',
         'handling_event_type' => 'A',
     );
 }
@@ -99,25 +111,25 @@ update_option( 'fst_letter_settings', array(
     'crid'           => '12345678',
     'stid'           => '310',
     'barcode_id'     => '00',
-    'return_address' => "FisHotel\n123 Reef Way\nChamplin MN 55316",
+    'return_address' => "Test Shop\n100 Test Lane\nSampleton MN 55555",
 ) );
 
-function e2e_order( $street = '11955 Champlin Dr', $sticker = true ) {
+function e2e_order( $street = '742 Example Ave', $sticker = true ) {
     $o = wc_create_order();
     $p = new WC_Product_Simple();
     $p->set_name( 'EA Sticker Pack' );
     $p->set_regular_price( '5' );
     $p->save();
     $o->add_product( $p, 1 );
-    $o->set_billing_first_name( 'Jeff' );
-    $o->set_billing_last_name( 'Test' );
+    $o->set_billing_first_name( 'Robin' );
+    $o->set_billing_last_name( 'Example' );
     $o->set_billing_email( 'customer@example.com' );
-    $o->set_shipping_first_name( 'Jeff' );
-    $o->set_shipping_last_name( 'Test' );
+    $o->set_shipping_first_name( 'Robin' );
+    $o->set_shipping_last_name( 'Example' );
     $o->set_shipping_address_1( $street );
-    $o->set_shipping_city( 'Champlin' );
+    $o->set_shipping_city( 'Sampleton' );
     $o->set_shipping_state( 'MN' );
-    $o->set_shipping_postcode( '55316' );
+    $o->set_shipping_postcode( '55555' );
     $o->set_shipping_country( 'US' );
     if ( $sticker ) {
         $o->update_meta_data( FST_Letters::STICKER_META, '1' );
@@ -134,8 +146,8 @@ function e2e_order( $street = '11955 Champlin Dr', $sticker = true ) {
 $order  = e2e_order();
 $letter = FST_Letters::get_or_create_for_order( $order );
 e2e( ! is_wp_error( $letter ), 'letter created' . ( is_wp_error( $letter ) ? ': ' . $letter->get_error_message() : '' ) );
-e2e( 'validated' === $letter->address_status, 'Champlin address validated (DPV Y)' );
-e2e( '55316234055' === $letter->routing_code, 'routing code = 55316 + 2340 + 55' );
+e2e( 'validated' === $letter->address_status, 'test address validated (DPV Y)' );
+e2e( '55555012345' === $letter->routing_code, 'routing code = 55555 + 0123 + 45' );
 e2e( 1 === preg_match( '/^00310901234567\d{6}$/', $letter->tracking_code ), 'tracking code = 00 + 310 + MID + 6-digit serial' );
 $serial_after_create = FST_Letters::current_serial();
 e2e( 31 === strlen( $letter->imb ), 'IMb is 31 digits' );
@@ -236,7 +248,7 @@ e2e( 0 === count( preg_grep( '/iv\.usps\.com/', $GLOBALS['e2e_http'] ) ), 'Likel
 $bad_order = e2e_order( '1 Nowhere Rd', false );
 $bad       = FST_Letters::get_or_create_for_order( $bad_order );
 e2e( ! is_wp_error( $bad ) && 'unvalidated' === $bad->address_status, 'bad address → letter still created, flagged unvalidated' );
-e2e( '55316' === $bad->routing_code && 25 === strlen( $bad->imb ), 'bad address uses a 5-digit routing code' );
+e2e( '55555' === $bad->routing_code && 25 === strlen( $bad->imb ), 'bad address uses a 5-digit routing code' );
 e2e( '' !== (string) wc_get_order( $bad_order->get_id() )->get_meta( '_fst_letter_address_warning' ), '"address not fully validated" saved on the order' );
 e2e( 'letter' === $bad->contents, 'non-sticker order defaults to "letter"' );
 
@@ -271,6 +283,10 @@ $ns2_order = e2e_order();
 $ns2       = FST_Letters::get_or_create_for_order( $ns2_order );
 FST_Letters::mark_mailed( $ns2->id, gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - 6 * DAY_IN_SECONDS ) );
 FST_Letters::check_flags();
+e2e( '' === FST_Letters::get( $ns2->id )->flag, 'a letter IV-MTR was never asked about is not flagged' );
+FST_Shipment::update( $ns2->shipment_id, array( 'last_checked' => current_time( 'mysql' ) ) );
+FST_Letters::check_flags();
+e2e( 'no_scan' === FST_Letters::get( $ns2->id )->flag, 'once IV-MTR was asked and found nothing: flagged no_scan' );
 $GLOBALS['e2e_scans'][ $ns2->imb ] = array( e2e_scan( current_time( 'timestamp' ) - HOUR_IN_SECONDS, '891', 'Phase 1a - Origin Processing' ) );
 FST_Shipment::update( $ns2->shipment_id, array( 'last_checked' => null ) );
 FST_Letters::run_cron();
@@ -287,7 +303,7 @@ e2e( ! empty( $am->mailed_at ) && 'in_transit' === FST_Shipment::get( $am->shipm
 // ---------------------------------------------------------------------------
 // 7. Package tracking unaffected.
 // ---------------------------------------------------------------------------
-$pkg_order = e2e_order( '11955 Champlin Dr', false );
+$pkg_order = e2e_order( '742 Example Ave', false );
 $pkg_id    = FST_Shipment::create( array( 'order_id' => $pkg_order->get_id(), 'tracking_number' => '1Z999AA10123456784', 'carrier' => 'ups', 'status' => 'in_transit' ) );
 $due       = FST_Shipment::get_due_for_poll();
 $due_carriers = array_unique( wp_list_pluck( $due, 'carrier' ) );
@@ -318,10 +334,25 @@ if ( method_exists( FST()->order, 'set_ship_mode' ) ) {
     $sm_letter = FST_Letters::get_or_create_for_order( $sm_order );
     $sm = FST()->order->set_ship_mode( $sm_order->get_id(), array( 'mode' => 'local' ) );
     e2e( ! is_wp_error( $sm ), 'an order whose only shipment is a sticker letter can still be marked Local pickup' . ( is_wp_error( $sm ) ? ': ' . $sm->get_error_message() : '' ) );
-    $box_order = e2e_order( '11955 Champlin Dr', false );
+    $box_order = e2e_order( '742 Example Ave', false );
     FST_Shipment::create( array( 'order_id' => $box_order->get_id(), 'tracking_number' => '1ZBOXONLY000001', 'carrier' => 'ups', 'status' => 'in_transit' ) );
     $sm2 = FST()->order->set_ship_mode( $box_order->get_id(), array( 'mode' => 'local' ) );
     e2e( is_wp_error( $sm2 ) && 'fst_order_has_shipments' === $sm2->get_error_code(), 'an order with a real box label is still blocked from Local pickup' );
 }
+
+// ---------------------------------------------------------------------------
+// 9. A letter is not a box (24 Nov review, must-fix 2-4).
+// ---------------------------------------------------------------------------
+$nb_order  = e2e_order();
+$nb_letter = FST_Letters::get_or_create_for_order( $nb_order );
+$nb_cost   = FST()->order->set_label_cost( $nb_letter->shipment_id, array( 'label_cost' => '0.73' ) );
+e2e( is_wp_error( $nb_cost ) && 'fst_letter_not_box' === $nb_cost->get_error_code(), 'a label cost cannot be recorded on a letter' );
+$nb_desc = FST()->order->describe_order_shipments( $nb_order->get_id() );
+e2e( array() === $nb_desc['shipments'] && 1 === count( $nb_desc['letters'] ) && 'usps_letter' === $nb_desc['letters'][0]['carrier'], 'REST order shipments: the letter is under letters[], not shipments[]' );
+e2e( array() === FST_Shipment::get_order_boxes( $nb_order->get_id() ), 'get_order_boxes(): a letter is no box' );
+$nb_add = FST()->order->add_tracking( array( 'order_id' => $nb_order->get_id(), 'tracking_number' => $nb_letter->imb . '9', 'carrier' => 'usps_letter', 'line_item_ids' => array_keys( $nb_order->get_items() ) ) );
+e2e( is_wp_error( $nb_add ) && 'fst_invalid_carrier' === $nb_add->get_error_code(), 'add-tracking refuses carrier usps_letter' );
+FST_Shipment::delete( $nb_letter->shipment_id );
+e2e( 'voided' === FST_Letters::get( $nb_letter->id )->state, 'removing the letter shipment voids the letter' );
 
 echo $GLOBALS['e2e_fail'] ? "\n{$GLOBALS['e2e_fail']} FAILED\n" : "\nALL PASSED\n";

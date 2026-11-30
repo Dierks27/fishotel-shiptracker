@@ -57,7 +57,7 @@ class FST_Letter_Address {
      * @return array {
      *     @type string $status       validated|partial|unvalidated
      *     @type string $routing_code 11, 9, 5 or 0 digits
-     *     @type string $message      Human explanation (warnings for Jeff)
+     *     @type string $message      Human explanation (warnings for the shop)
      *     @type array  $address      Address to print (standardized when available)
      * }
      */

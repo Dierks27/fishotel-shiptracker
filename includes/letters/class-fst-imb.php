@@ -205,8 +205,10 @@ class FST_IMb {
             $full_dots++;
         }
         $ext_dots = ( $full_dots - $trk_dots ) / 2; // Ascender/descender extension.
-        $qh_dots  = $snap( $args['quiet_h'] );
-        $qv_dots  = $snap( $args['quiet_v'] );
+        // Quiet zones are minimums: round UP to whole dots (at 203 dpi,
+        // rounding 0.125 in gave 25 dots = 0.1232 in, under the spec).
+        $qh_dots  = max( 1, (int) ceil( $args['quiet_h'] * $dpi - 1e-9 ) );
+        $qv_dots  = max( 1, (int) ceil( $args['quiet_v'] * $dpi - 1e-9 ) );
 
         $n          = strlen( $bars );
         $width_dots = $qh_dots * 2 + ( $n - 1 ) * $pitch_dots + $w_dots;

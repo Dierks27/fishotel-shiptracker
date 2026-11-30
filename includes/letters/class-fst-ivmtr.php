@@ -10,7 +10,7 @@
  *   - Piece: GET https://iv.usps.com/ivws_api/informedvisapi/api/mt/get/piece/imb/{imb}
  *            → { message, data: { imb, ..., scans: [ { scan_date_time,
  *              scan_event_code, scan_facility_*, mail_phase, ... } ] } }
- *   - Limit: 500 requests/min per CRID (HTTP 429). Data kept 30 days after scan.
+ *   - Limit: 500 requests/min per CRID (HTTP 429). USPS keeps scan data 120 days (User Guide v2.19.9 §17.1).
  *
  * These credentials are SEPARATE from the developers.usps.com OAuth2 client
  * credentials used for package tracking and address validation.
@@ -78,7 +78,13 @@ class FST_IVMTR {
         // Blank password field = keep the stored one.
         $pw = isset( $in['ivmtr_password'] ) ? (string) $in['ivmtr_password'] : '';
         if ( '' !== $pw ) {
-            $out['ivmtr_password'] = self::encrypt( $pw );
+            $encrypted = self::encrypt( $pw );
+            if ( is_wp_error( $encrypted ) ) {
+                // Never store the password readable: keep what was there and say why.
+                set_transient( 'fst_letter_settings_error', $encrypted->get_error_message(), 60 );
+            } else {
+                $out['ivmtr_password'] = $encrypted;
+            }
         }
 
         // Any credential change invalidates the token and the verified flag.
@@ -153,7 +159,7 @@ class FST_IVMTR {
                 <th scope="row"><label for="fst_letter_opcode_map"><?php esc_html_e( 'Opcode overrides', 'fishotel-shiptracker' ); ?></label></th>
                 <td>
                     <textarea id="fst_letter_opcode_map" name="fst_letter[opcode_map]" rows="3" class="large-text code" placeholder="896=final&#10;893=destination"><?php echo esc_textarea( $s['opcode_map'] ?? '' ); ?></textarea>
-                    <p class="description"><?php esc_html_e( 'Optional. One "opcode=stage" per line (stages: origin, destination, final, ignore). Scans are mapped by their IV-MTR mail phase first, then by the built-in opcode list (IV-MTR Operation Codes List v11.2). Use this only if a real letter shows an unmapped opcode in the log.', 'fishotel-shiptracker' ); ?></p>
+                    <p class="description"><?php esc_html_e( 'Optional. One "opcode=stage" per line. Stages: origin (picked up and cancelled), destination (at the post office near the customer), final (sorted for the mail carrier\'s route), redirect (being forwarded or sent back to you), ignore. Each scan is read by its opcode from the built-in list (IV-MTR Operation Codes List v11.2); only an opcode not on the list is read by its mail phase. Use this only if a real letter shows an unmapped opcode in the log.', 'fishotel-shiptracker' ); ?></p>
                 </td>
             </tr>
         </table>
@@ -176,8 +182,9 @@ class FST_IVMTR {
             }
 
             // Try the refresh token before sending the password again.
-            $refresh = get_option( self::REFRESH_OPTION );
-            if ( $refresh ) {
+            // It is stored encrypted, like the password.
+            $refresh = self::decrypt( (string) get_option( self::REFRESH_OPTION, '' ) );
+            if ( '' !== $refresh ) {
                 $token = self::auth_request( self::REFRESH_URL, array(
                     'refresh_token' => $refresh,
                     'grant_type'    => 'authorization',
@@ -236,8 +243,15 @@ class FST_IVMTR {
 
         $ttl = isset( $body['expires_in'] ) ? max( 60, (int) $body['expires_in'] - 60 ) : 840;
         set_transient( self::TOKEN_TRANSIENT, $body['access_token'], $ttl );
-        if ( ! empty( $body['refresh_token'] ) ) {
-            update_option( self::REFRESH_OPTION, $body['refresh_token'], 'no' );
+        if ( ! empty( $body['refresh_token'] ) && is_string( $body['refresh_token'] ) ) {
+            // Encrypted like the password: with it anyone could read the
+            // Mailer ID's mail data. No openssl → not kept (log in each time).
+            $encrypted = self::encrypt( $body['refresh_token'] );
+            if ( is_wp_error( $encrypted ) || '' === $encrypted ) {
+                delete_option( self::REFRESH_OPTION );
+            } else {
+                update_option( self::REFRESH_OPTION, $encrypted, 'no' );
+            }
         }
 
         return $body['access_token'];
@@ -271,7 +285,9 @@ class FST_IVMTR {
 
         $result = self::get_piece( $probe, true );
 
-        if ( is_wp_error( $result ) && in_array( $result->get_error_code(), array( 'fst_ivmtr_auth', 'fst_ivmtr_forbidden', 'fst_ivmtr_unreachable', 'fst_ivmtr_bad_response' ), true ) ) {
+        // Any error fails the test: polling only starts once the piece API
+        // has answered properly (HTTP 200 with its data / message fields).
+        if ( is_wp_error( $result ) ) {
             return $result;
         }
 
@@ -345,14 +361,40 @@ class FST_IVMTR {
             return new WP_Error( 'fst_ivmtr_forbidden', 'IV-MTR says this BCG user is not authorized (HTTP 403). The user needs BSA or BSA Delegate access to the IV-MTR service for this MID.' );
         }
 
-        // No data yet for this IMb: 404, empty data, or a "not found" message.
-        $data = is_array( $body ) && isset( $body['data'] ) ? $body['data'] : null;
-        if ( 404 === $code || ( 200 === $code && empty( $data ) ) ) {
-            FST_Letters::log( sprintf( 'IV-MTR poll %s: no piece data yet (HTTP %d)', $imb, $code ), 'debug' );
-            return array( 'found' => false, 'scans' => array(), 'raw' => is_array( $body ) ? $body : array() );
+        // 404 is "the server could not be reached" in the IV-MTR toolkit, not
+        // "no such piece": the API address may have moved.
+        if ( 404 === $code ) {
+            FST_Letters::log( sprintf( 'IV-MTR poll %s: HTTP 404 %s', $imb, substr( $raw, 0, 300 ) ), 'error' );
+            return new WP_Error( 'fst_ivmtr_unreachable', 'IV-MTR answered HTTP 404 (not found) for the piece lookup. USPS may have moved the IV-MTR API. Ask the IV Solutions Center for the current address.' );
         }
 
-        if ( 200 !== $code || ! is_array( $data ) ) {
+        // A real answer is JSON with "data" and "message".
+        if ( 200 !== $code || ! is_array( $body ) || ! ( array_key_exists( 'data', $body ) || array_key_exists( 'message', $body ) ) ) {
+            FST_Letters::log( sprintf( 'IV-MTR poll %s: unexpected HTTP %d %s', $imb, $code, substr( $raw, 0, 500 ) ), 'error' );
+            return new WP_Error( 'fst_ivmtr_bad_response', sprintf( 'Unexpected IV-MTR response (HTTP %d).', $code ) );
+        }
+
+        $data    = isset( $body['data'] ) ? $body['data'] : null;
+        $message = isset( $body['message'] ) && is_scalar( $body['message'] ) ? trim( (string) $body['message'] ) : '';
+
+        if ( empty( $data ) ) {
+            // { "data": null, "message": "User is not authorized to view data" }:
+            // the login cannot see this Mailer ID's mail (since Sept 2026 only
+            // the CRID that owns the MID, or its delegate, gets piece data).
+            if ( '' !== $message && self::message_denies_access( $message ) ) {
+                FST_Letters::log( sprintf( 'IV-MTR poll %s: no data, message "%s"', $imb, $message ), 'error' );
+                return new WP_Error( 'fst_ivmtr_forbidden', sprintf( 'IV-MTR says: "%s". The BCG login must belong to the CRID that owns your Mailer ID (or be its delegate) and have IV-MTR access.', $message ) );
+            }
+            // The connection test accepts only a plain "nothing for this barcode".
+            if ( $probe && '' !== $message && ! self::message_means_no_data( $message ) ) {
+                FST_Letters::log( sprintf( 'IV-MTR test: no data, message "%s"', $message ), 'error' );
+                return new WP_Error( 'fst_ivmtr_bad_response', sprintf( 'IV-MTR answered without data: "%s".', $message ) );
+            }
+            FST_Letters::log( sprintf( 'IV-MTR poll %s: no piece data yet%s', $imb, '' !== $message ? ' (message "' . $message . '")' : '' ), 'debug' );
+            return array( 'found' => false, 'scans' => array(), 'raw' => $body );
+        }
+
+        if ( ! is_array( $data ) ) {
             FST_Letters::log( sprintf( 'IV-MTR poll %s: unexpected HTTP %d %s', $imb, $code, substr( $raw, 0, 500 ) ), 'error' );
             return new WP_Error( 'fst_ivmtr_bad_response', sprintf( 'Unexpected IV-MTR response (HTTP %d).', $code ) );
         }
@@ -361,6 +403,26 @@ class FST_IVMTR {
         FST_Letters::log( sprintf( 'IV-MTR poll %s: %d scan(s)', $imb, count( $scans ) ) );
 
         return array( 'found' => true, 'scans' => $scans, 'raw' => $data );
+    }
+
+    /**
+     * Does an IV-MTR message say the login may not see the data?
+     *
+     * @param string $message
+     * @return bool
+     */
+    public static function message_denies_access( $message ) {
+        return (bool) preg_match( '/not\s+authori[sz]ed|unauthori[sz]ed|forbidden|access\s+denied|permission|not\s+allowed|not\s+associated|invalid\s+(token|user|credential)/i', (string) $message );
+    }
+
+    /**
+     * Does an IV-MTR message only say there is nothing for this barcode yet?
+     *
+     * @param string $message
+     * @return bool
+     */
+    public static function message_means_no_data( $message ) {
+        return (bool) preg_match( '/\bno\s+(piece\s+|scan\s+|mail\s*piece\s+)?(data|records?|results?|pieces?|scans?)\b|\bnot\s+found\b/i', (string) $message );
     }
 
     private static function api_get( $url, $token ) {
@@ -420,17 +482,31 @@ class FST_IVMTR {
 
     private static function key() {
         $salt = ( defined( 'AUTH_KEY' ) ? AUTH_KEY : '' ) . ( defined( 'SECURE_AUTH_SALT' ) ? SECURE_AUTH_SALT : '' );
+        if ( '' === $salt && function_exists( 'wp_salt' ) ) {
+            $salt = wp_salt( 'auth' );
+        }
         return hash( 'sha256', 'fst-ivmtr|' . $salt, true );
     }
 
+    /**
+     * Encrypt a secret for the database.
+     *
+     * @param string $plain
+     * @return string|WP_Error 'enc1:…' ('' stays ''), or WP_Error when this
+     *                         PHP cannot encrypt — the secret is then not
+     *                         stored at all, never stored readable.
+     */
     public static function encrypt( $plain ) {
-        if ( '' === $plain || ! function_exists( 'openssl_encrypt' ) ) {
+        if ( '' === $plain ) {
             return $plain;
+        }
+        if ( ! function_exists( 'openssl_encrypt' ) || ! function_exists( 'random_bytes' ) ) {
+            return new WP_Error( 'fst_ivmtr_no_openssl', 'Not saved: this server\'s PHP has no OpenSSL, so the IV-MTR password cannot be stored safely. Ask your host to turn on the PHP OpenSSL extension, then enter the password again.' );
         }
         $iv     = random_bytes( 16 );
         $cipher = openssl_encrypt( $plain, 'aes-256-cbc', self::key(), OPENSSL_RAW_DATA, $iv );
         if ( false === $cipher ) {
-            return $plain;
+            return new WP_Error( 'fst_ivmtr_encrypt_failed', 'Not saved: the IV-MTR password could not be encrypted on this server.' );
         }
         $mac = hash_hmac( 'sha256', $iv . $cipher, self::key(), true );
         return 'enc1:' . base64_encode( $iv . $mac . $cipher );

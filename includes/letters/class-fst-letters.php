@@ -38,6 +38,9 @@ class FST_Letters {
     /** Letter statuses that are still "in flight" (polled + flag-checked). */
     const ACTIVE_STATUSES = array( 'label_created', 'in_transit', 'out_for_delivery' );
 
+    /** Letter e-mail shortcodes whose values are HTML this plugin builds (not escaped). */
+    const HTML_SHORTCODES = array( '{tracking_progress}', '{tracking_timeline}', '{tracking_events}', '{order_summary}', '{track_button}' );
+
     /** Letter statuses that count as "delivery-ish" for the 14-day check. */
     const DELIVERYISH_STATUSES = array( 'out_for_delivery', 'likely_delivered' );
 
@@ -48,6 +51,9 @@ class FST_Letters {
     public function __construct() {
         // Same cron hook as package polling, after packages + EasyPost backfill.
         add_action( 'fst_poll_shipments', array( __CLASS__, 'run_cron' ), 30 );
+
+        // Tools > Erase Personal Data: blank the address kept on each letter.
+        add_filter( 'wp_privacy_personal_data_erasers', array( __CLASS__, 'register_eraser' ) );
     }
 
     /**
@@ -200,8 +206,8 @@ class FST_Letters {
 
         $max = (int) pow( 10, (int) $len ) - 1; // 999999 or 999999999.
 
-        // Make sure the row exists (no autoload so it's never served stale from alloptions).
-        add_option( 'fst_letter_serial', '0', '', 'no' );
+        // Make sure the row exists. Normally the DB upgrade made it already.
+        self::seed_serial_counter();
 
         $updated = $wpdb->query( $wpdb->prepare(
             "UPDATE {$wpdb->options}
@@ -224,6 +230,30 @@ class FST_Letters {
         }
 
         return $serial;
+    }
+
+    /**
+     * Create the serial counter row (value 0, never autoloaded) if it is
+     * not there yet. Safe to run any number of times, and at the same
+     * moment from two requests.
+     *
+     * INSERT IGNORE on the unique option_name, not add_option(): WordPress's
+     * add_option() is an upsert (INSERT … ON DUPLICATE KEY UPDATE) once its
+     * cache says the option is missing, so two requests that both see it
+     * missing could put the counter back to 0 after the first one used it,
+     * and both would get serial 1. Runs from the activator and from the
+     * DB 1.4.0 → 1.5.0 upgrade (FST_Activator::maybe_update()).
+     */
+    public static function seed_serial_counter() {
+        global $wpdb;
+        $wpdb->query( $wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
+            'fst_letter_serial',
+            '0',
+            'no'
+        ) );
+        wp_cache_delete( 'fst_letter_serial', 'options' );
+        wp_cache_delete( 'notoptions', 'options' );
     }
 
     /**
@@ -307,7 +337,7 @@ class FST_Letters {
             );
         }
 
-        add_option( 'fst_letter_serial', '0', '', 'no' );
+        self::seed_serial_counter();
         $wpdb->update( $wpdb->options, array( 'option_value' => (string) $value ), array( 'option_name' => 'fst_letter_serial' ) );
         wp_cache_delete( 'fst_letter_serial', 'options' );
 
@@ -371,16 +401,44 @@ class FST_Letters {
      */
     private static function acquire_lock( $order_id ) {
         $key = 'fst_letter_lock_' . (int) $order_id;
-        // add_option is an INSERT on a unique key → atomic.
-        if ( add_option( $key, time(), '', 'no' ) ) {
+        // INSERT IGNORE on the unique option_name is atomic: only one request
+        // inserts the row. (WordPress's add_option() is an upsert, so two
+        // requests could both "win" with it.)
+        if ( self::insert_option_once( $key, (string) time() ) ) {
             return true;
         }
         // Stale lock (crashed request) → clear after 60 s.
-        if ( (int) get_option( $key ) < time() - 60 ) {
+        if ( (int) self::read_option_raw( $key ) < time() - 60 ) {
             delete_option( $key );
-            return add_option( $key, time(), '', 'no' );
+            return self::insert_option_once( $key, (string) time() );
         }
         return false;
+    }
+
+    /**
+     * INSERT IGNORE one non-autoloaded option row.
+     *
+     * @return bool True when this call made the row.
+     */
+    private static function insert_option_once( $name, $value ) {
+        global $wpdb;
+        $made = $wpdb->query( $wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)",
+            $name,
+            $value,
+            'no'
+        ) );
+        wp_cache_delete( $name, 'options' );
+        wp_cache_delete( 'notoptions', 'options' );
+        return 1 === (int) $made;
+    }
+
+    /**
+     * An option's value straight from the table (no cache).
+     */
+    private static function read_option_raw( $name ) {
+        global $wpdb;
+        return $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) );
     }
 
     private static function release_lock( $order_id ) {
@@ -536,6 +594,9 @@ class FST_Letters {
         $old = self::get( $letter_id );
         if ( ! $old || 'voided' === $old->state ) {
             return new WP_Error( 'fst_letter_missing', 'Letter not found or already voided.' );
+        }
+        if ( $old->mailed_at ) {
+            return new WP_Error( 'fst_letter_mailed', 'This letter is already mailed, so its barcode cannot be replaced. Use Resend to send a new letter.' );
         }
 
         $order = wc_get_order( $old->order_id );
@@ -783,7 +844,8 @@ class FST_Letters {
         }
 
         $sent = wp_mail( $to, $rendered['subject'], $rendered['html_body'], array( 'Content-Type: text/html; charset=UTF-8' ) );
-        self::log( sprintf( 'Letter email (%s) to %s for order %d: %s', $status, $to, $order->get_id(), $sent ? 'sent' : 'FAILED' ), $sent ? 'info' : 'error' );
+        // The order id only: the customer's e-mail address stays out of the log.
+        self::log( sprintf( 'Letter email (%s) for order %d: %s', $status, $order->get_id(), $sent ? 'sent' : 'FAILED' ), $sent ? 'info' : 'error' );
         return $sent;
     }
 
@@ -798,8 +860,18 @@ class FST_Letters {
             return null;
         }
 
-        $subject = str_replace( array_keys( $replacements ), array_values( $replacements ), $tpl['subject'] );
-        $body    = str_replace( array_keys( $replacements ), array_values( $replacements ), $tpl['body'] );
+        // The subject is plain text. In the HTML body every value is
+        // escaped (a customer's name is typed by the customer) except the
+        // ones this plugin builds as HTML itself.
+        $subject_values = array();
+        $body_values    = array();
+        foreach ( $replacements as $key => $value ) {
+            $subject_values[ $key ] = wp_strip_all_tags( (string) $value );
+            $body_values[ $key ]    = in_array( $key, self::HTML_SHORTCODES, true ) ? (string) $value : esc_html( (string) $value );
+        }
+
+        $subject = str_replace( array_keys( $subject_values ), array_values( $subject_values ), $tpl['subject'] );
+        $body    = str_replace( array_keys( $body_values ), array_values( $body_values ), $tpl['body'] );
 
         return array(
             'subject'   => $subject,
@@ -959,9 +1031,19 @@ class FST_Letters {
      *  - no_scan: mailed N days ago (default 5) and still zero scans.
      *  - stale:   N days (default 14) after mailing with no delivery-ish status.
      * Flags are admin-only. Customers never hear about them.
+     *
+     * Only while IV-MTR is set up and verified (FST_IVMTR::is_ready()), and
+     * only for letters IV-MTR has been asked about (last_checked set).
      */
     public static function check_flags() {
         global $wpdb;
+
+        // "No scans" means something only when IV-MTR is working and has been
+        // asked about the letter. Without it every mailed letter would be
+        // flagged and offered for a needless resend.
+        if ( ! class_exists( 'FST_IVMTR' ) || ! FST_IVMTR::is_ready() ) {
+            return;
+        }
 
         $s        = self::get_settings();
         $no_scan  = max( 1, (int) $s['no_scan_days'] );
@@ -974,6 +1056,7 @@ class FST_Letters {
         $stale_rows = $wpdb->get_results( $wpdb->prepare(
             "SELECT l.* FROM {$letters} l INNER JOIN {$ship} s ON s.id = l.shipment_id
              WHERE l.state = 'active' AND l.mailed_at IS NOT NULL
+             AND s.last_checked IS NOT NULL
              AND l.mailed_at < DATE_SUB(%s, INTERVAL %d DAY)
              AND s.status NOT IN ('out_for_delivery','likely_delivered')
              AND l.flag != 'stale'",
@@ -988,6 +1071,7 @@ class FST_Letters {
         $no_scan_rows = $wpdb->get_results( $wpdb->prepare(
             "SELECT l.* FROM {$letters} l INNER JOIN {$ship} s ON s.id = l.shipment_id
              WHERE l.state = 'active' AND l.mailed_at IS NOT NULL
+             AND s.last_checked IS NOT NULL
              AND l.mailed_at < DATE_SUB(%s, INTERVAL %d DAY)
              AND l.scan_count = 0
              AND l.flag = ''",
@@ -1042,6 +1126,76 @@ class FST_Letters {
             'SELECT l.* FROM ' . self::table() . ' l INNER JOIN ' . FST_Shipment::table() . " s ON s.id = l.shipment_id
              WHERE l.state = 'active' AND l.flag != '' AND l.flag_dismissed = 0 ORDER BY l.flagged_at ASC LIMIT 50"
         );
+    }
+
+    /* ------------------------------------------------------------------
+     * Privacy
+     * ---------------------------------------------------------------- */
+
+    /**
+     * Add the letters eraser to Tools > Erase Personal Data.
+     *
+     * @param array $erasers
+     * @return array
+     */
+    public static function register_eraser( $erasers ) {
+        $erasers = is_array( $erasers ) ? $erasers : array();
+        $erasers['fishotel-shiptracker-letters'] = array(
+            'eraser_friendly_name' => 'ShipTracker letter addresses',
+            'callback'             => array( __CLASS__, 'privacy_erase' ),
+        );
+        return $erasers;
+    }
+
+    /**
+     * Eraser callback: blank the address kept on the letters of every order
+     * billed to this e-mail address. The barcode, dates and scan counts
+     * stay (they say nothing about the person).
+     *
+     * @param string $email
+     * @param int    $page
+     * @return array WordPress eraser response.
+     */
+    public static function privacy_erase( $email, $page = 1 ) {
+        $order_ids = array();
+        if ( is_email( $email ) && function_exists( 'wc_get_orders' ) ) {
+            $order_ids = wc_get_orders( array(
+                'billing_email' => $email,
+                'limit'         => -1,
+                'return'        => 'ids',
+                'status'        => 'any',
+                'type'          => 'shop_order',
+            ) );
+        }
+        $erased = self::erase_recipients( (array) $order_ids );
+
+        return array(
+            'items_removed'  => $erased > 0,
+            'items_retained' => false,
+            'messages'       => $erased > 0 ? array( sprintf( 'Removed the address from %d USPS letter record(s).', $erased ) ) : array(),
+            'done'           => true,
+        );
+    }
+
+    /**
+     * Blank the recipient address of the letters of these orders.
+     *
+     * @param int[] $order_ids
+     * @return int Letter rows changed.
+     */
+    public static function erase_recipients( array $order_ids ) {
+        global $wpdb;
+        $order_ids = array_values( array_unique( array_filter( array_map( 'absint', $order_ids ) ) ) );
+        if ( empty( $order_ids ) ) {
+            return 0;
+        }
+        $changed = $wpdb->query(
+            'UPDATE ' . self::table() . " SET recipient = '', address_message = '' WHERE order_id IN (" . implode( ',', $order_ids ) . ") AND ( recipient != '' OR address_message != '' )"
+        );
+        if ( $changed ) {
+            self::log( sprintf( 'Privacy eraser: address removed from %d letter record(s) (orders %s).', (int) $changed, implode( ', ', $order_ids ) ), 'notice' );
+        }
+        return (int) $changed;
     }
 
     /**

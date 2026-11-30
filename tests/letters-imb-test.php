@@ -55,7 +55,7 @@ if ( 66 === $n ) {
 
 // SVG round-trip: rebuild the bar string from the drawn rectangles.
 foreach ( array( 203, 300, 600 ) as $dpi ) {
-    $bars = FST_IMb::encode( '00310901234567000001', '55316234055' );
+    $bars = FST_IMb::encode( '00310901234567000001', '55555012345' );
     $svg  = FST_IMb::render_svg( $bars, array( 'dpi' => $dpi ) );
     preg_match_all( '/<rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"\/>/', $svg, $m, PREG_SET_ORDER );
     $tops = array_map( function ( $r ) { return (int) $r[2]; }, $m );
