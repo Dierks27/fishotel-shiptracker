@@ -179,36 +179,15 @@ class FST_IMb {
      * @return string SVG markup.
      */
     public static function render_svg( $bars, $args = array() ) {
-        $args = array_merge( array(
-            'dpi'            => 203,
-            'bar_width'      => 0.020,
-            'pitch'          => 1 / 22,
-            'full_height'    => 0.145,
-            'tracker_height' => 0.048,
-            'quiet_h'        => 0.125,
-            'quiet_v'        => 0.040,
-        ), $args );
-
-        $dpi = max( 100, (int) $args['dpi'] );
-
-        // Snap to whole printer dots.
-        $snap = static function ( $inches, $min_dots = 1 ) use ( $dpi ) {
-            return max( $min_dots, (int) round( $inches * $dpi ) );
-        };
-
-        $w_dots     = $snap( $args['bar_width'] );
-        $pitch_dots = $snap( $args['pitch'], $w_dots + 1 );
-        $full_dots  = $snap( $args['full_height'] );
-        $trk_dots   = $snap( $args['tracker_height'] );
-        // Keep tracker centred: make (full - tracker) even.
-        if ( ( $full_dots - $trk_dots ) % 2 ) {
-            $full_dots++;
-        }
-        $ext_dots = ( $full_dots - $trk_dots ) / 2; // Ascender/descender extension.
-        // Quiet zones are minimums: round UP to whole dots (at 203 dpi,
-        // rounding 0.125 in gave 25 dots = 0.1232 in, under the spec).
-        $qh_dots  = max( 1, (int) ceil( $args['quiet_h'] * $dpi - 1e-9 ) );
-        $qv_dots  = max( 1, (int) ceil( $args['quiet_v'] * $dpi - 1e-9 ) );
+        $d          = self::dims( $args );
+        $dpi        = $d['dpi'];
+        $w_dots     = $d['w_dots'];
+        $pitch_dots = $d['pitch_dots'];
+        $full_dots  = $d['full_dots'];
+        $trk_dots   = $d['trk_dots'];
+        $ext_dots   = $d['ext_dots'];
+        $qh_dots    = $d['qh_dots'];
+        $qv_dots    = $d['qv_dots'];
 
         $n          = strlen( $bars );
         $width_dots = $qh_dots * 2 + ( $n - 1 ) * $pitch_dots + $w_dots;
@@ -243,6 +222,64 @@ class FST_IMb {
         return '<svg xmlns="http://www.w3.org/2000/svg" class="fst-imb" width="' . $w_in . 'in" height="' . $h_in . 'in"'
             . ' viewBox="0 0 ' . $width_dots . ' ' . $height_dots . '" shape-rendering="crispEdges" role="img" aria-label="Intelligent Mail barcode">'
             . '<rect width="100%" height="100%" fill="#fff"/><g fill="#000">' . $rects . '</g></svg>';
+    }
+
+    /**
+     * The barcode's sizes in printer dots, as render_svg() draws it, and
+     * the whole 65-bar picture in inches (quiet zones included).
+     *
+     * @param array $args As render_svg().
+     * @return array dpi, w_dots, pitch_dots, full_dots, trk_dots, ext_dots,
+     *               qh_dots, qv_dots, width_in, height_in, quiet_h_in.
+     */
+    public static function dims( $args = array() ) {
+        $args = array_merge( array(
+            'dpi'            => 203,
+            'bar_width'      => 0.020,
+            'pitch'          => 1 / 22,
+            'full_height'    => 0.145,
+            'tracker_height' => 0.048,
+            'quiet_h'        => 0.125,
+            'quiet_v'        => 0.040,
+        ), $args );
+
+        $dpi = max( 100, (int) $args['dpi'] );
+
+        // Snap to whole printer dots.
+        $snap = static function ( $inches, $min_dots = 1 ) use ( $dpi ) {
+            return max( $min_dots, (int) round( $inches * $dpi ) );
+        };
+
+        $w_dots     = $snap( $args['bar_width'] );
+        $pitch_dots = $snap( $args['pitch'], $w_dots + 1 );
+        $full_dots  = $snap( $args['full_height'] );
+        $trk_dots   = $snap( $args['tracker_height'] );
+        // Keep tracker centred: make (full - tracker) even.
+        if ( ( $full_dots - $trk_dots ) % 2 ) {
+            $full_dots++;
+        }
+        $ext_dots = ( $full_dots - $trk_dots ) / 2; // Ascender/descender extension.
+        // Quiet zones are minimums: round UP to whole dots (at 203 dpi,
+        // rounding 0.125 in gave 25 dots = 0.1232 in, under the spec).
+        $qh_dots  = max( 1, (int) ceil( $args['quiet_h'] * $dpi - 1e-9 ) );
+        $qv_dots  = max( 1, (int) ceil( $args['quiet_v'] * $dpi - 1e-9 ) );
+
+        $width_dots  = $qh_dots * 2 + 64 * $pitch_dots + $w_dots;
+        $height_dots = $qv_dots * 2 + $full_dots;
+
+        return array(
+            'dpi'        => $dpi,
+            'w_dots'     => $w_dots,
+            'pitch_dots' => $pitch_dots,
+            'full_dots'  => $full_dots,
+            'trk_dots'   => $trk_dots,
+            'ext_dots'   => $ext_dots,
+            'qh_dots'    => $qh_dots,
+            'qv_dots'    => $qv_dots,
+            'width_in'   => $width_dots / $dpi,
+            'height_in'  => $height_dots / $dpi,
+            'quiet_h_in' => $qh_dots / $dpi,
+        );
     }
 
     /**

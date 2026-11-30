@@ -409,6 +409,14 @@ class FST_Letters_Admin {
     /**
      * Label geometry per size setting. All values in inches.
      *
+     * The default, '4x6', is one 4 × 6 thermal label (RX106HD, 203 dpi)
+     * that goes ACROSS a 5 × 7 envelope: the label is laid out landscape
+     * (6 wide × 4 high, as it sits on the envelope), but the printed page
+     * is 4 × 6 portrait, the way a 4-inch roll printer feeds it, with the
+     * layout turned 90° on it. So the print dialog needs nothing ticked:
+     * the page already is the label stock, and "Fit to page" / landscape
+     * would only make it wrong.
+     *
      * @return array { page_w, page_h, box_w, box_h, rotate }
      */
     public static function label_geometry( $size, $s ) {
@@ -423,10 +431,193 @@ class FST_Letters_Admin {
                 return array( 'page_w' => $w, 'page_h' => $h, 'box_w' => $w, 'box_h' => $h, 'rotate' => false );
             case '4x6':
             default:
-                // 4x6 thermal stock, laid out landscape (6 wide × 4 tall) so the
-                // label sits across a #10 envelope with the stamp corner free.
                 return array( 'page_w' => 4, 'page_h' => 6, 'box_w' => 6, 'box_h' => 4, 'rotate' => true );
         }
+    }
+
+    /**
+     * Where the 4 × 6 label goes on a 5 × 7 envelope (inches from the
+     * envelope's left and top edges, envelope landscape: 7 long × 5 high).
+     * Its top and right edges sit 1/4 in in from the envelope's, so the
+     * stamp box on the label is the envelope's top-right corner.
+     */
+    const ENVELOPE_5X7 = array( 'w' => 7.0, 'h' => 5.0, 'label_left' => 0.75, 'label_top' => 0.25 );
+
+    /**
+     * Return address lines: the Letters setting, or, when it is empty,
+     * the shop's name and WooCommerce's store address.
+     *
+     * @param string $setting The return address typed under Settings > Letters.
+     * @return string[]
+     */
+    public static function return_lines( $setting ) {
+        $lines = array_values( array_filter( array_map( 'trim', preg_split( '/\R/', (string) $setting ) ), 'strlen' ) );
+        if ( $lines ) {
+            return $lines;
+        }
+
+        $country = (string) get_option( 'woocommerce_default_country', '' );
+        $state   = false !== strpos( $country, ':' ) ? substr( $country, strpos( $country, ':' ) + 1 ) : '';
+        $lines   = array(
+            (string) get_bloginfo( 'name' ),
+            (string) get_option( 'woocommerce_store_address', '' ),
+            (string) get_option( 'woocommerce_store_address_2', '' ),
+            trim( preg_replace( '/\s+/', ' ', get_option( 'woocommerce_store_city', '' ) . ' ' . $state . ' ' . get_option( 'woocommerce_store_postcode', '' ) ) ),
+        );
+        return array_values( array_filter( array_map( 'trim', $lines ), 'strlen' ) );
+    }
+
+    /**
+     * The label's layout (pure). Inches, in the label's own upright frame
+     * (for '4x6' that is 6 wide × 4 high, as it sits on the envelope).
+     *
+     * USPS rules it keeps (DMM 202 / USPS-B-3200, letters):
+     *   - the whole address block, barcode included, inside the OCR read
+     *     area (5/8 in to 2-3/4 in above the envelope's bottom edge, 1/2 in
+     *     in from its sides), with room for a label stuck 1/4 in off;
+     *   - the barcode in the address block, directly above the name line,
+     *     with its quiet zones (white, 0.125 in left / right, 0.028 in+
+     *     above / below) — they are part of the barcode picture;
+     *   - nothing in the bottom 5/8 in of the envelope (barcode clear zone);
+     *   - the top-right corner left blank for the stamp.
+     *
+     * @param string $size      Label size setting.
+     * @param array  $s         Letter settings (custom width / height, printer_dpi).
+     * @param array  $to_lines  Delivery address lines.
+     * @param int    $return_n  Return address lines.
+     * @return array
+     */
+    public static function label_layout( $size, $s, array $to_lines, $return_n = 3 ) {
+        $geo = self::label_geometry( $size, $s );
+        $w   = (float) $geo['box_w'];
+        $h   = (float) $geo['box_h'];
+        $dpi = max( 100, (int) ( isset( $s['printer_dpi'] ) ? $s['printer_dpi'] : 203 ) );
+
+        // Address type: 13 pt bold capitals (about 7.7 characters per inch,
+        // inside USPS's 7–14), smaller for a very long line.
+        $max_len = 0;
+        foreach ( $to_lines as $line ) {
+            $max_len = max( $max_len, strlen( (string) $line ) );
+        }
+        $font = 13;
+        foreach ( array( 13, 12, 11, 10 ) as $pt ) {
+            $font = $pt;
+            if ( $max_len * $pt * 0.72 / 72 <= min( 5.0, $w - 0.8 ) ) {
+                break;
+            }
+        }
+        $line_h = $font * 1.15 / 72;
+
+        // The barcode picture as FST_IMb::render_svg() draws it at this dpi.
+        $bar       = FST_IMb::dims( array( 'dpi' => $dpi ) );
+        $qh        = $bar['quiet_h_in'];
+        $bar_w_in  = $bar['width_in'];
+        $bar_h_in  = $bar['height_in'];
+        $text_w    = $max_len * $font * 0.72 / 72;
+        $block_w   = max( $bar_w_in - 2 * $qh, $text_w );
+        $block_h   = $bar_h_in + 0.02 + count( $to_lines ) * $line_h;
+
+        $layout = array(
+            'geo'      => $geo,
+            'font_pt'  => $font,
+            'line_h'   => round( $line_h, 4 ),
+            'quiet_h'  => round( $qh, 4 ),
+            'return'   => array( 'left' => 0.25, 'top' => 0.2, 'width' => min( 3.0, $w * 0.5 ), 'font_pt' => 10 ),
+            'ref'      => null,
+            'stamp'    => null,
+            'to'       => array(),
+        );
+
+        switch ( $size ) {
+            case 'env10':
+                // Printed straight on a #10: address block at the usual spot.
+                $layout['to'] = array( 'left' => 3.5, 'bottom' => 0.75 );
+                $layout['stamp_clear'] = array( 'left' => $w - 1.75, 'top' => 0, 'width' => 1.75, 'height' => 1.5 );
+                break;
+            case '4x6_portrait':
+                $layout['to']    = array( 'left' => 0.3, 'bottom' => round( $h * 0.35, 3 ) );
+                $layout['stamp'] = array( 'left' => $w - 1.15, 'top' => 0.15, 'width' => 1.0, 'height' => 1.1 );
+                $layout['ref']   = array( 'left' => 0.25, 'top' => 0.2 + $return_n * 10 * 1.2 / 72 + 0.1, 'font_pt' => 8 );
+                break;
+            default: // '4x6' and 'custom': landscape across the envelope.
+                $layout['stamp'] = array( 'left' => round( $w - 0.15 - 1.0, 3 ), 'top' => 0.15, 'width' => 1.0, 'height' => 1.1 );
+                $layout['ref']   = array( 'left' => round( $layout['return']['left'] + $layout['return']['width'] + 0.15, 3 ), 'top' => 0.22, 'font_pt' => 8 );
+                // Middle of the label, inside the OCR read area: on the
+                // envelope the block must stay between 5/8 in and 2-3/4 in
+                // above the bottom edge. With the label stuck 3/4 in up
+                // (ENVELOPE_5X7) and 1/4 in to spare either way, that is
+                // 0.35 to 1.75 in above the label's bottom; the block is
+                // centred in that band.
+                $left   = ( $w - $block_w ) / 2;
+                $left   = max( 0.4, min( $left, $w - 0.3 - $block_w ) );
+                $bottom = max( 0.35, min( 1.75 - $block_h, 1.05 - $block_h / 2 ) );
+                $layout['to'] = array( 'left' => round( $left, 3 ), 'bottom' => round( $bottom, 3 ) );
+        }
+        $layout['to']['width']  = round( $block_w, 3 );
+        $layout['to']['height'] = round( $block_h, 3 );
+        $layout['to']['top_from_bottom'] = round( $layout['to']['bottom'] + $block_h, 3 );
+
+        return $layout;
+    }
+
+    /**
+     * The printable label page (pure: everything it shows comes in $m).
+     *
+     * @param array $m {
+     *     layout (label_layout()), return_lines, to_lines, svg (FST_IMb::render_svg()),
+     *     order_ref ('#1234' or ''), title, toolbar (HTML, already escaped; '' for none),
+     *     auto_print (bool)
+     * }
+     * @return string HTML document.
+     */
+    public static function label_document( array $m ) {
+        $l   = $m['layout'];
+        $geo = $l['geo'];
+        $in  = static function ( $v ) {
+            return rtrim( rtrim( number_format( (float) $v, 4, '.', '' ), '0' ), '.' ) . 'in';
+        };
+
+        $css  = '@page { size: ' . $in( $geo['page_w'] ) . ' ' . $in( $geo['page_h'] ) . '; margin: 0; }' . "\n";
+        $css .= 'html, body { margin: 0; padding: 0; background: #fff; }' . "\n";
+        $css .= 'body { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #000; }' . "\n";
+        $css .= '.page { width: ' . $in( $geo['page_w'] ) . '; height: ' . $in( $geo['page_h'] ) . '; position: relative; overflow: hidden; background: #fff; }' . "\n";
+        $css .= '.box { width: ' . $in( $geo['box_w'] ) . '; height: ' . $in( $geo['box_h'] ) . '; position: absolute; top: 0; left: 0;'
+            . ( $geo['rotate'] ? ' transform-origin: top left; transform: translateX(' . $in( $geo['page_w'] ) . ') rotate(90deg);' : '' ) . ' }' . "\n";
+        $css .= '.return { position: absolute; left: ' . $in( $l['return']['left'] ) . '; top: ' . $in( $l['return']['top'] ) . '; width: ' . $in( $l['return']['width'] ) . '; font-size: ' . (int) $l['return']['font_pt'] . 'pt; line-height: 1.2; color: #000; overflow: hidden; white-space: nowrap; }' . "\n";
+        if ( $l['ref'] ) {
+            $css .= '.ref { position: absolute; left: ' . $in( $l['ref']['left'] ) . '; top: ' . $in( $l['ref']['top'] ) . '; font-size: ' . (int) $l['ref']['font_pt'] . 'pt; color: #000; white-space: nowrap; }' . "\n";
+        }
+        if ( $l['stamp'] ) {
+            $css .= '.stamp { position: absolute; left: ' . $in( $l['stamp']['left'] ) . '; top: ' . $in( $l['stamp']['top'] ) . '; width: ' . $in( $l['stamp']['width'] ) . '; height: ' . $in( $l['stamp']['height'] ) . '; box-sizing: border-box; border: 1px dashed #000; font-size: 7pt; color: #000; text-align: center; padding-top: 0.42in; }' . "\n";
+        }
+        $css .= '.to { position: absolute; left: ' . $in( $l['to']['left'] ) . '; bottom: ' . $in( $l['to']['bottom'] ) . '; }' . "\n";
+        $css .= '.to svg { display: block; margin: 0 0 0.02in -' . $in( $l['quiet_h'] ) . '; } /* the bars line up with the address; the quiet zones are the white around them */' . "\n";
+        $css .= '.to .lines { font-size: ' . (int) $l['font_pt'] . 'pt; line-height: 1.15; font-weight: bold; text-transform: uppercase; white-space: nowrap; color: #000; }' . "\n";
+        $css .= '.toolbar { font: 13px -apple-system, "Segoe UI", sans-serif; padding: 12px; background: #f6f7f7; border-bottom: 1px solid #ddd; }' . "\n";
+        $css .= '.toolbar .warn { color: #b32d2e; font-weight: 600; margin: 6px 0; }' . "\n";
+        $css .= '@media print { .toolbar { display: none; } html, body { width: ' . $in( $geo['page_w'] ) . '; height: ' . $in( $geo['page_h'] ) . '; overflow: hidden; } }' . "\n";
+        $css .= '@media screen { .page { margin: 16px; box-shadow: 0 0 0 1px #ccc; } }' . "\n";
+
+        $esc = static function ( $t ) {
+            return htmlspecialchars( (string) $t, ENT_QUOTES, 'UTF-8' );
+        };
+
+        $html  = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>" . $esc( $m['title'] ) . "</title>\n<style>\n" . $css . "</style>\n</head>\n<body>\n";
+        $html .= isset( $m['toolbar'] ) ? (string) $m['toolbar'] : '';
+        $html .= "<div class=\"page\">\n<div class=\"box\">\n";
+        $html .= '<div class="return">' . implode( '<br>', array_map( $esc, $m['return_lines'] ) ) . "</div>\n";
+        if ( $l['ref'] && '' !== (string) $m['order_ref'] ) {
+            $html .= '<div class="ref">' . $esc( $m['order_ref'] ) . "</div>\n";
+        }
+        if ( $l['stamp'] ) {
+            $html .= '<div class="stamp">STAMP</div>' . "\n";
+        }
+        $html .= '<div class="to">' . $m['svg'] . '<div class="lines">' . implode( '<br>', array_map( $esc, $m['to_lines'] ) ) . "</div></div>\n";
+        $html .= "</div>\n</div>\n";
+        if ( ! empty( $m['auto_print'] ) ) {
+            $html .= "<script>window.addEventListener('load', function () { setTimeout(function () { window.print(); }, 300); });</script>\n";
+        }
+        return $html . "</body>\n</html>\n";
     }
 
     public function render_label_page() {
@@ -448,10 +639,13 @@ class FST_Letters_Admin {
         $s     = FST_Letters::get_settings();
 
         if ( isset( $_GET['size'] ) ) {
-            $s['label_size'] = sanitize_key( wp_unslash( $_GET['size'] ) );
+            $size = sanitize_key( wp_unslash( $_GET['size'] ) );
+            if ( in_array( $size, array( '4x6', '4x6_portrait', 'env10', 'custom' ), true ) ) {
+                $s['label_size'] = $size;
+            }
         }
-        $geo = self::label_geometry( $s['label_size'], $s );
 
+        // The first print applies the order-status rule; a reprint changes nothing.
         FST_Letters::record_print( $letter );
         FST_Letters::log( sprintf( 'Label printed for letter %d (IMb %s), size %s', $letter->id, $letter->imb, $s['label_size'] ) );
 
@@ -459,90 +653,44 @@ class FST_Letters_Admin {
         $svg  = FST_IMb::render_svg( $bars, array( 'dpi' => (int) $s['printer_dpi'] ) );
 
         $to = json_decode( (string) $letter->recipient, true );
-        if ( ! is_array( $to ) ) {
-            $to = array();
-        }
+        $to_lines     = FST_Letter_Address::label_lines( is_array( $to ) ? $to : array() );
+        $return_lines = self::return_lines( $s['return_address'] );
+        $layout       = self::label_layout( $s['label_size'], $s, $to_lines, count( $return_lines ) );
 
-        $to_lines = array_filter( array(
-            $to['name'] ?? '',
-            $to['company'] ?? '',
-            trim( ( $to['address1'] ?? '' ) . ' ' . ( $to['address2'] ?? '' ) ),
-            trim( ( $to['city'] ?? '' ) . ' ' . ( $to['state'] ?? '' ) . '  ' . ( $to['zip'] ?? '' ) ),
-        ) );
-        $to_lines = array_map( 'strtoupper', $to_lines );
-
-        $return_lines = array_filter( array_map( 'trim', explode( "\n", (string) $s['return_address'] ) ) );
-        if ( empty( $return_lines ) ) {
-            $return_lines = array( get_bloginfo( 'name' ) );
-        }
-
-        // Layout positions (inches) inside the label box.
-        $env      = 'env10' === $s['label_size'];
-        $portrait = $geo['box_h'] > $geo['box_w'];
-        $to_left  = $env ? 3.5 : ( $portrait ? 0.3 : max( 0.3, $geo['box_w'] * 0.3 ) );
-        // Keep the address block clear of the bottom 5/8" (USPS barcode clear zone)
-        // and inside the OCR read area.
-        $to_bottom = $portrait ? $geo['box_h'] * 0.35 : 0.75;
+        ob_start();
         ?>
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title><?php echo esc_html( sprintf( 'Letter label — order #%s', $order ? $order->get_order_number() : $letter->order_id ) ); ?></title>
-<style>
-    @page { size: <?php echo esc_html( $geo['page_w'] ); ?>in <?php echo esc_html( $geo['page_h'] ); ?>in; margin: 0; }
-    html, body { margin: 0; padding: 0; background: #fff; }
-    body { font-family: Arial, Helvetica, sans-serif; color: #000; }
-    .page { width: <?php echo esc_html( $geo['page_w'] ); ?>in; height: <?php echo esc_html( $geo['page_h'] ); ?>in; position: relative; overflow: hidden; }
-    .box {
-        width: <?php echo esc_html( $geo['box_w'] ); ?>in; height: <?php echo esc_html( $geo['box_h'] ); ?>in;
-        position: absolute; top: 0; left: 0;
-        <?php if ( $geo['rotate'] ) : ?>
-        transform-origin: top left; transform: translateX(<?php echo esc_html( $geo['page_w'] ); ?>in) rotate(90deg);
-        <?php endif; ?>
-    }
-    .return { position: absolute; top: 0.25in; left: 0.25in; font-size: 9pt; line-height: 1.25; }
-    .ref { position: absolute; top: 0.25in; right: 0.25in; font-size: 7pt; color: #444; }
-    .to { position: absolute; left: <?php echo esc_html( $to_left ); ?>in; bottom: <?php echo esc_html( $to_bottom ); ?>in; }
-    .to svg { display: block; margin-left: -0.125in; } /* left quiet zone lines up with the address text */
-    .to .lines { font-size: 11pt; line-height: 1.25; font-weight: bold; letter-spacing: 0.02em; }
-    .toolbar { font: 13px -apple-system, Segoe UI, sans-serif; padding: 12px; background: #f6f7f7; border-bottom: 1px solid #ddd; }
-    .toolbar .warn { color: #b32d2e; font-weight: 600; margin: 6px 0; }
-    @media print { .toolbar { display: none; } }
-    @media screen { .page { margin: 16px; box-shadow: 0 0 0 1px #ccc; } }
-</style>
-</head>
-<body>
 <div class="toolbar">
     <button onclick="window.print()">Print</button>
-    &nbsp;Print at <strong>100% / Actual size</strong> (no "fit to page"), margins none.
-    Size: <?php echo esc_html( $s['label_size'] ); ?> &middot; <?php echo (int) $s['printer_dpi']; ?> dpi &middot;
-    IMb <?php echo esc_html( FST_IMb::format_human( $letter->tracking_code, $letter->routing_code, FST_Letters::mid_length( $s['mid'] ) ) ); ?>
+    &nbsp;Print at <strong>100% / Actual size</strong>, margins none. The page is already the 4 × 6 label: tick nothing else.
+    <?php if ( '4x6' === $s['label_size'] ) : ?>
+        <div>Stick it across a 5 × 7 envelope, 1/4 inch in from the top and right edges, and put the stamp in the dashed box.</div>
+    <?php endif; ?>
+    <div>Size: <?php echo esc_html( $s['label_size'] ); ?> &middot; <?php echo (int) $s['printer_dpi']; ?> dpi &middot;
+    IMb <?php echo esc_html( FST_IMb::format_human( $letter->tracking_code, $letter->routing_code, FST_Letters::mid_length( $s['mid'] ) ) ); ?></div>
     <?php if ( 'validated' !== $letter->address_status ) : ?>
         <div class="warn">&#9888; Address not fully validated: <?php echo esc_html( $letter->address_message ); ?> The barcode uses a <?php echo strlen( $letter->routing_code ); ?>-digit routing code.</div>
     <?php endif; ?>
     <div>Other sizes:
-        <?php foreach ( array( '4x6' => '4×6 (landscape on envelope)', '4x6_portrait' => '4×6 portrait', 'env10' => '#10 envelope' ) as $k => $lbl ) : ?>
+        <?php foreach ( array( '4x6' => '4×6 across a 5×7 envelope', '4x6_portrait' => '4×6 portrait', 'env10' => '#10 envelope' ) as $k => $lbl ) : ?>
             <a href="<?php echo esc_url( add_query_arg( 'size', $k ) ); ?>"><?php echo esc_html( $lbl ); ?></a> &nbsp;
         <?php endforeach; ?>
     </div>
 </div>
-<div class="page">
-    <div class="box">
-        <div class="return"><?php echo implode( '<br>', array_map( 'esc_html', $return_lines ) ); ?></div>
-        <?php if ( ! $env ) : ?>
-            <div class="ref"><?php echo esc_html( $order ? '#' . $order->get_order_number() : '' ); ?></div>
-        <?php endif; ?>
-        <div class="to">
-            <?php echo $svg; // Generated by FST_IMb::render_svg — numeric attributes only. ?>
-            <div class="lines"><?php echo implode( '<br>', array_map( 'esc_html', $to_lines ) ); ?></div>
-        </div>
-    </div>
-</div>
-<script>window.addEventListener('load', function () { setTimeout(function () { window.print(); }, 300); });</script>
-</body>
-</html>
         <?php
+        $toolbar = ob_get_clean();
+
+        // Everything in the document is escaped by label_document() except
+        // the toolbar (escaped above) and the barcode SVG (numbers only).
+        echo self::label_document( array( // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+            'layout'       => $layout,
+            'return_lines' => $return_lines,
+            'to_lines'     => $to_lines,
+            'svg'          => $svg,
+            'order_ref'    => $order ? 'Order #' . $order->get_order_number() : '',
+            'title'        => sprintf( 'Letter label — order #%s', $order ? $order->get_order_number() : $letter->order_id ),
+            'toolbar'      => $toolbar,
+            'auto_print'   => true,
+        ) );
         exit;
     }
 
@@ -571,9 +719,10 @@ class FST_Letters_Admin {
             <p style="margin-top:0;"><strong><?php esc_html_e( 'Only letters the USPS machines can sort get scans', 'fishotel-shiptracker' ); ?></strong></p>
             <p><?php esc_html_e( 'USPS sorting machines read the barcode. A letter that cannot go through the machines is sorted by hand: it gets no scans, so ShipTracker never hears about it, and it needs extra postage (the "nonmachinable" surcharge).', 'fishotel-shiptracker' ); ?></p>
             <ul style="list-style:disc;margin-left:1.5em;margin-bottom:0;">
-                <li><?php esc_html_e( 'Use a plain #10 envelope (about 9.5 × 4.1 inches). Keep it flat and bendable, with the same thickness all over.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'A 5 × 7 inch envelope is a machinable letter: USPS letters run from 3.5 × 5 up to 6-1/8 × 11-1/2 inches, and 7 long ÷ 5 high = 1.4, inside the 1.3 to 2.5 shape the machines take. A square envelope is not.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Keep it flat and bendable, the same thickness all over and well under 1/4 inch thick: one or two flat stickers and the label are fine. A Forever stamp pays for up to 1 ounce.', 'fishotel-shiptracker' ); ?></li>
                 <li><?php esc_html_e( 'No cardboard stiffener, no thick or lumpy pack of stickers, no clasp, button or string.', 'fishotel-shiptracker' ); ?></li>
-                <li><?php esc_html_e( 'Put the label so the address reads along the long side of the envelope (the 4×6 landscape label does this).', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'The address must read along the long side of the envelope: stick the 4×6 label across it, the long way.', 'fishotel-shiptracker' ); ?></li>
                 <li><?php esc_html_e( 'Letters never get a "delivered" scan. "Likely delivered" is ShipTracker\'s estimate from the last sorting scan.', 'fishotel-shiptracker' ); ?></li>
             </ul>
         </div>
@@ -628,14 +777,15 @@ class FST_Letters_Admin {
         <table class="form-table">
             <tr>
                 <th scope="row"><label for="fst_letter_return_address"><?php esc_html_e( 'Return address', 'fishotel-shiptracker' ); ?></label></th>
-                <td><textarea id="fst_letter_return_address" name="fst_letter[return_address]" rows="4" class="regular-text"><?php echo esc_textarea( $s['return_address'] ); ?></textarea></td>
+                <td><textarea id="fst_letter_return_address" name="fst_letter[return_address]" rows="4" class="regular-text"><?php echo esc_textarea( $s['return_address'] ); ?></textarea>
+                    <p class="description"><?php esc_html_e( 'Printed in the label\'s top-left corner. Leave it empty to use the shop name and the store address from WooCommerce > Settings > General.', 'fishotel-shiptracker' ); ?></p></td>
             </tr>
             <tr>
                 <th scope="row"><label for="fst_letter_label_size"><?php esc_html_e( 'Label size', 'fishotel-shiptracker' ); ?></label></th>
                 <td>
                     <select id="fst_letter_label_size" name="fst_letter[label_size]">
                         <?php foreach ( array(
-                            '4x6'          => '4×6 thermal (RX106HD), landscape on a #10 envelope',
+                            '4x6'          => '4×6 thermal (RX106HD), across a 5×7 envelope',
                             '4x6_portrait' => '4×6 thermal, portrait',
                             'env10'        => '#10 envelope (print directly on the envelope)',
                             'custom'       => 'Custom size (landscape layout)',
@@ -646,6 +796,7 @@ class FST_Letters_Admin {
                     &nbsp;<?php esc_html_e( 'Custom:', 'fishotel-shiptracker' ); ?>
                     <input type="number" step="0.125" min="3" max="12" name="fst_letter[label_custom_width]" value="<?php echo esc_attr( $s['label_custom_width'] ); ?>" class="small-text"> ×
                     <input type="number" step="0.125" min="2" max="12" name="fst_letter[label_custom_height]" value="<?php echo esc_attr( $s['label_custom_height'] ); ?>" class="small-text"> in
+                    <p class="description" id="fst-letter-placement"><?php esc_html_e( 'With the 4×6 label: stick it across a 5×7 envelope, the long way, 1/4 inch in from the envelope\'s top and right edges, and put the stamp in the dashed box at the label\'s top-right corner (the envelope\'s top-right corner).', 'fishotel-shiptracker' ); ?></p>
                 </td>
             </tr>
             <tr>

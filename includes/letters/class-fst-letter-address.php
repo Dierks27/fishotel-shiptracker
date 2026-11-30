@@ -264,4 +264,69 @@ class FST_Letter_Address {
 
         return $body['access_token'];
     }
+
+    /* ------------------------------------------------------------------
+     * Printing
+     * ---------------------------------------------------------------- */
+
+    /**
+     * The delivery address as USPS likes it on a letter (Publication 28):
+     * capitals, no punctuation, CITY ST ZIP+4 on the last line (the ZIP+4
+     * when USPS validation gave one). Pure.
+     *
+     * The unit (address2) goes on the street line when the line stays 40
+     * characters or less, else on its own line just above it, as USPS
+     * allows. A non-US address gets its country code as a last line.
+     *
+     * @param array $to Recipient: name, company, address1, address2, city, state, zip, country.
+     * @return string[] Lines, top to bottom.
+     */
+    public static function label_lines( array $to ) {
+        $get = static function ( $key ) use ( $to ) {
+            return isset( $to[ $key ] ) ? self::usps_clean( $to[ $key ] ) : '';
+        };
+
+        $lines   = array();
+        $lines[] = $get( 'name' );
+        $lines[] = $get( 'company' );
+
+        $street = $get( 'address1' );
+        $unit   = $get( 'address2' );
+        if ( '' !== $unit && strlen( $street . ' ' . $unit ) > 40 ) {
+            $lines[] = $unit;
+            $lines[] = $street;
+        } else {
+            $lines[] = trim( $street . ' ' . $unit );
+        }
+
+        $zip     = strtoupper( trim( preg_replace( '/[^0-9A-Za-z\- ]/', '', isset( $to['zip'] ) ? (string) $to['zip'] : '' ) ) );
+        $lines[] = trim( preg_replace( '/\s+/', ' ', $get( 'city' ) . ' ' . $get( 'state' ) . ' ' . $zip ) );
+
+        $country = $get( 'country' );
+        if ( '' !== $country && 'US' !== $country ) {
+            $lines[] = $country;
+        }
+
+        return array_values( array_filter( $lines, 'strlen' ) );
+    }
+
+    /**
+     * One address field in capitals with punctuation taken out. Kept: the
+     * hyphen (ZIP+4, hyphenated names and house numbers), "#" (a unit),
+     * "/" (1/2 house numbers) and "&". Pure.
+     *
+     * @param mixed $text
+     * @return string
+     */
+    public static function usps_clean( $text ) {
+        $text = (string) $text;
+        if ( function_exists( 'remove_accents' ) ) {
+            $text = remove_accents( $text ); // José → Jose (WordPress).
+        }
+        $text = strtoupper( $text );
+        $text = preg_replace( "/[.'\x60\"]|\xE2\x80[\x98\x99]/", '', $text ); // O'Brien → OBRIEN, St. → ST.
+        $text = preg_replace( '/[^A-Z0-9#\/&\- ]+/', ' ', $text );
+        $text = preg_replace( '/\s*-\s*/', '-', $text );
+        return trim( preg_replace( '/\s+/', ' ', $text ) );
+    }
 }
