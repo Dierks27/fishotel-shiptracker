@@ -146,6 +146,10 @@ function e2e_order( $street = '742 Example Ave', $sticker = true, $with_med = fa
     if ( $sticker ) {
         $o->update_meta_data( FST_Letters::STICKER_META, '1' );
     }
+    // The FisHotel Batch Manager holds a "fish order without a delivery date"
+    // once, at checkout; these test orders skip checkout, so mark that check
+    // as done or it puts them On hold here.
+    $o->update_meta_data( '_fishotel_shipping_date_checked', '1' );
     $o->set_status( 'processing' );
     $o->calculate_totals();
     $o->save();

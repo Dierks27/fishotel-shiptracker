@@ -249,17 +249,26 @@ Kill switches (both default to ON):
 
 ### USPS Letters (stickers by mail)
 1. On the order, the **USPS Letter Tracking** box appears. It's at the top for orders with `_fishotel_sticker_mail_letter`. Click **Print letter label**. This validates the address, assigns a serial, builds the IMb, creates a `usps_letter` shipment (Label Created) and opens the printable label.
-2. Print at 100% / actual size, stick the label on a #10 envelope, add a Forever stamp. The barcode is tracking only; the stamp pays postage.
+2. Print at 100% / actual size (nothing else to tick: the page is 4 × 6 portrait, the way the RX106HD feeds its 4-inch roll, with the 6 × 4 landscape layout turned on it). Stick the label across a 5 × 7 envelope, 1/4 in in from its top and right edges, and put a Forever stamp in the dashed box (the envelope's top-right corner). The barcode is tracking only; the stamp pays postage.
 3. Click **Mark mailed** to set In Transit and send "Your sticker is on its way!". The first IV-MTR scan also marks the letter mailed automatically.
 4. Reprinting reuses the same IMb. **Void & regenerate** (only before it is mailed) issues a new serial and logs it.
 5. IV-MTR scans move the letter to At local post office (Out for Delivery), then **Likely Delivered** (at once on opcode 517). A PARS scan (forwarded / returned) sets Exception. Each scan is read by its opcode first; only an opcode not on the list falls back to its mail phase. Letters have no delivery scan, so they are never marked "Delivered".
 6. Admin notices show letters with no scans after 5 days, and letters 14 days out with no delivery-type scan (with a one-click **Resend**) — only while IV-MTR is verified and has been asked about the letter.
 
-Only machinable letters get scans (plain #10, flat, bendable, no stiffener, address along the long side); the Letters tab says so.
+Only machinable letters get scans (a 5 × 7 envelope is one: letter size, aspect ratio 1.4 within 1.3–2.5; flat, bendable, no stiffener, address along the long side); the Letters tab says so.
+
+**The label** (`FST_Letters_Admin::label_layout()` / `label_document()`, pure; `FST_Letter_Address::label_lines()`): top-left the return address (the Letters setting, else the shop name and WooCommerce's store address — `return_lines()`), 10 pt black; top-right a dashed stamp box kept blank; the order number small between them; in the middle the delivery address in 13 pt bold capitals, USPS style (no punctuation, `CITY ST ZIP+4`; a unit that does not fit on the street line goes on the line above; 12–10 pt for a very long line), with the barcode directly above the name line. The block sits inside the envelope's OCR read area (5/8 in to 2-3/4 in above the bottom, 1/2 in from the sides) with 1/4 in to spare for hand placement, clear of the bottom 5/8 in barcode clear zone (`FST_Letters_Admin::ENVELOPE_5X7` holds where the label goes). Bars at 203 dpi: 4 dots wide, 9-dot pitch (22.6/in), full 30 dots (0.148 in), tracker 10 dots, quiet zones 26 / 9 dots (`FST_IMb::dims()`).
+
+**The order status** (the owner's rule, 30 Nov 2026):
+- A letter row lists its order's sticker lines as `line_item_ids` (`FST_Letters::sticker_line_item_ids()`: item meta `_fh_sticker` = `free` / `extra` from the Sticker giveaway, or a line of a design in `fishotel_sticker_giveaway_settings['sticker_product_ids']`; filter `fst_letter_line_item_ids`). It covers those lines like a box (`is_order_fully_shipped()` and REST `line_items[].covered`); with no sticker line the list is `[]`, never NULL.
+- The FIRST print of the label (`FST_Letters::record_print()`: one conditional UPDATE on `label_printed_at IS NULL`) applies the add-tracking rule (`apply_print_status()`): Processing and every line covered (boxes + letters) → **Shipped**, never Completed, with a note; otherwise a note that the sticker letter was printed and other items are not marked shipped yet. Any other status is left alone. A reprint changes nothing.
+- A letter counts as **delivered** 24 hours after its final local scan (`wp_fst_letters.final_scan_at`, from `FST_Carrier_USPS_Letter::final_scan_time()`: the latest scan once the letter reached its local post office; a later scan restarts the 24 hours; a forward / return scan clears it) while its status is At local post office / Likely delivered (`FST_Letters::counts_as_delivered()`). Cron (`FST_Letters::count_due_delivered()` on `fst_poll_shipments`) then stamps `delivered_counted_at` once and runs `FST_Tracker::maybe_complete_for_letter()`: Auto-Complete Orders on, order Processing or Shipped, and EVERY line in a delivered shipment (boxes `delivered`, letters past their 24 hours) → **Completed**; else a note. `is_order_fully_delivered()` counts a letter only for the lines it lists. The letter box says "Final local scan 11-30-26 2:14 PM — completes 12-01-26 2:14 PM".
+- A letter voided or removed after the order went Shipped leaves the status alone, with a note.
+- Packages are unchanged. The FisHotel Misc Today line still drops the order once the letter is mailed (`mailed_at`, read through `FST_Letters::get_by_order()`).
 
 **A letter is not a box.** `FST_Order::get_effective_shipments()` and `FST_Shipment::get_order_boxes()` leave `usps_letter` rows out (use `FST_Order::get_order_letters()` / `FST_Shipment::only_letters()` for them); `GET /order/{id}/shipments` lists them under `letters[]` (and `source_orders[].letters[]`), never `shipments[]`; `set_label_cost()` refuses them (`fst_letter_not_box`); add-tracking refuses `usps_letter` (`fst_invalid_carrier`); only `usps` is ever promoted to EasyPost; `FST_Shipment::delete()` on a letter row voids its letter. The plugin's own Shipment Tracking box shows boxes only; the orders-list Tracking column still shows a letter's badge.
 
-**Upgrade on live:** DB 1.4.0 → 1.5.0 runs in `FST_Activator::maybe_update()` on the first page load of the new code — no activation (never press Activate on a site with EasyPost keys: activation queues an EasyPost backfill). It adds `wp_fst_letters` (dbDelta) and seeds `fst_letter_serial` with `INSERT IGNORE` (`FST_Letters::seed_serial_counter()`), calls no carrier, and is safe to run twice.
+**Upgrade on live:** DB 1.4.0 → 1.5.0 runs in `FST_Activator::maybe_update()` on the first page load of the new code — no activation (never press Activate on a site with EasyPost keys: activation queues an EasyPost backfill). It adds `wp_fst_letters` (dbDelta, with `final_scan_at` and `delivered_counted_at`) and seeds `fst_letter_serial` with `INSERT IGNORE` (`FST_Letters::seed_serial_counter()`), calls no carrier, and is safe to run twice.
 
 **Privacy:** Tools → Erase Personal Data blanks `wp_fst_letters.recipient` for the e-mail's orders (`FST_Letters::privacy_erase()`); logs name order ids, not e-mail addresses; the IV-MTR password and refresh token are stored encrypted (`enc1:`), and not at all when PHP has no OpenSSL.
 
@@ -357,7 +366,7 @@ The plugin creates six custom tables:
 **`wp_fst_letters`** (DB version 1.5.0) - Letter-only details, one row per IMb issued
 - shipment_id, order_id, imb, tracking_code (20), routing_code (0/5/9/11), serial, contents
 - recipient (JSON), address_status (validated/partial/unvalidated), address_message
-- label_printed_at, print_count, mailed_at, first_scan_at, last_scan_at, scan_count
+- label_printed_at (first print), print_count, mailed_at, first_scan_at, last_scan_at, scan_count, final_scan_at (final local scan; the 24 hours to "delivered" start here), delivered_counted_at
 - flag (''/no_scan/stale), flagged_at, flag_dismissed, state (active/voided/resent), replaces, replaced_by
 
 Letter shipments are normal `wp_fst_shipments` rows with `carrier = 'usps_letter'` and the IMb as `tracking_number`. They are excluded from `get_due_for_poll()`, late shipments and package analytics; `FST_Letters::run_cron()` polls them on the same `fst_poll_shipments` action (priority 30).
@@ -427,6 +436,8 @@ fishotel-shiptracker/
     ├── letters-imb-test.php         # IMb encoder vs USPS-B-3200 test vectors; SVG bars within spec
     ├── letters-not-a-box-test.php   # Letters left out of boxes, costs, REST shipments[], add-tracking and EasyPost; remove voids
     ├── letters-fixes-test.php       # Flags gate, opcode order, IV-MTR probe, serial seeding, secrets, privacy, quiet zone
+    ├── letters-status-test.php      # Order status: sticker lines covered, Shipped at first print, delivered 24 h after the final local scan, auto-complete, void after Shipped
+    ├── letters-label-test.php       # The 4×6 label across a 5×7 envelope: USPS address lines, return address, page / rotation, OCR area, stamp corner, bar sizes
     ├── letters-logic-test.php       # IV-MTR scans → statuses, likely delivered, Addresses API parsing, MID/STID rules
     ├── letters-serial-mysql.php     # By hand, scratch MySQL: 1,000 concurrent serials unique, wrap, 45-day skip, reset
     ├── letters-e2e-wp.php           # By hand, throwaway WP + WooCommerce (wp eval-file): full letter lifecycle, USPS mocked
@@ -508,7 +519,7 @@ The `/easypost-webhook` endpoint has no WordPress capability check (`permission_
 | `exception` | No | Delivery exception occurred |
 | `return_to_sender` | Yes | Being returned to sender |
 | `failure` | Yes | Delivery permanently failed |
-| `likely_delivered` | Letters only | Final carrier-route sort + no scans for N hours. Letters are never marked `delivered`. |
+| `likely_delivered` | Letters only | Final carrier-route sort + no scans for N hours. Letters are never marked `delivered`; for Auto-Complete a letter counts as delivered 24 hours after its final local scan. |
 
 ### Auto-Update Mechanism
 The plugin checks GitHub for new releases every 6 hours (cached). To release a new version:
