@@ -77,7 +77,7 @@ fst_assert( 'in_transit' === $r['status'], 'origin scans only → in_transit' );
 fst_assert( '2026-11-19 18:02:11' === $r['events'][0]['event_time'], 'events returned newest first' );
 
 $r = FST_Carrier_USPS_Letter::interpret( $scans, $now, 24 );
-fst_assert( 'out_for_delivery' === $r['status'], 'destination processing → out_for_delivery' );
+fst_assert( 'in_transit' === $r['status'], 'destination processing (the regional plant) → still in_transit, not "At local post office" (30 Nov review)' );
 
 $final = array_merge( $scans, FST_IVMTR::normalize_scans( array( 'scans' => array( scan( '2026-11-21T03:00:00', '919', 'Phase 3c - Destination Sequenced Carrier Sortation' ) ) ) ) );
 $r = FST_Carrier_USPS_Letter::interpret( $final, $now, 24 );
@@ -91,7 +91,7 @@ $r = FST_Carrier_USPS_Letter::interpret( $final, strtotime( '2026-11-21 20:00:00
 fst_assert( 'likely_delivered' === $r['status'], '"likely delivered" delay setting respected (12h)' );
 
 $r = FST_Carrier_USPS_Letter::interpret( $scans, strtotime( '2026-12-30 00:00:00' ), 24 );
-fst_assert( 'out_for_delivery' === $r['status'], 'destination-only silence never becomes likely_delivered' );
+fst_assert( 'in_transit' === $r['status'], 'destination-only silence never becomes likely_delivered' );
 
 foreach ( array( $scans, $final ) as $set ) {
     foreach ( array( $now, $now + 30 * DAY_IN_SECONDS ) as $t ) {

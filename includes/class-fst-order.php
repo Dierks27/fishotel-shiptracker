@@ -739,6 +739,11 @@ class FST_Order {
             return $normalized;
         }
 
+        $letter_barcode = self::refuse_letter_barcode( $normalized['tracking_number'] );
+        if ( is_wp_error( $letter_barcode ) ) {
+            return $letter_barcode;
+        }
+
         $order_id        = $normalized['order_id'];
         $tracking_number = $normalized['tracking_number'];
         $carrier         = $normalized['carrier'];
@@ -1009,7 +1014,7 @@ class FST_Order {
             'carrier'          => $row->carrier,
             'tracking_url'     => $this->get_carrier_url( $row ),
             'status'           => $row->status,
-            'status_label'     => FST_Carrier::get_status_label( $row->status ),
+            'status_label'     => FST_Carrier::get_status_label( $row->status, $row->carrier ),
             'status_detail'    => isset( $row->status_detail ) ? $row->status_detail : '',
             'tracker_provider' => isset( $row->tracker_provider ) ? $row->tracker_provider : '',
             'line_item_ids'    => $line_item_ids,
@@ -1485,7 +1490,7 @@ class FST_Order {
             'tracking_number' => $row->tracking_number,
             'carrier'         => $row->carrier,
             'status'          => $row->status,
-            'status_label'    => FST_Carrier::get_status_label( $row->status ),
+            'status_label'    => FST_Carrier::get_status_label( $row->status, $row->carrier ),
             'status_detail'   => isset( $row->status_detail ) ? $row->status_detail : '',
             'ship_date'       => isset( $row->ship_date ) ? $row->ship_date : null,
             'last_checked'    => isset( $row->last_checked ) ? $row->last_checked : null,
@@ -1871,6 +1876,32 @@ class FST_Order {
     }
 
     /**
+     * Refuse a USPS letter's barcode pasted in as tracking. It matches no
+     * carrier pattern (the whole barcode would become a UPS row) or looks
+     * like a USPS package number (its 20-digit tracking code, which on a
+     * site with EasyPost keys would start a paid EasyPost tracker). Spaces
+     * and dashes, as printed under the bars, are ignored.
+     *
+     * @param string $tracking_number
+     * @return true|WP_Error fst_letter_barcode
+     */
+    public static function refuse_letter_barcode( $tracking_number ) {
+        global $wpdb;
+        $digits = preg_replace( '/\D/', '', (string) $tracking_number );
+        if ( ! in_array( strlen( $digits ), array( 20, 25, 29, 31 ), true ) ) {
+            return true;
+        }
+        $is_letter = (bool) FST_Shipment::get_all_by_tracking( $digits, FST_Shipment::LETTER_CARRIER );
+        if ( ! $is_letter && 20 === strlen( $digits ) && class_exists( 'FST_Letters' ) ) {
+            $is_letter = (bool) $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM ' . FST_Letters::table() . ' WHERE tracking_code = %s LIMIT 1', $digits ) );
+        }
+        if ( $is_letter ) {
+            return new WP_Error( 'fst_letter_barcode', 'That number is a USPS letter barcode from this shop. Letters are handled in the USPS Letter Tracking box on the order, not added as tracking.' );
+        }
+        return true;
+    }
+
+    /**
      * Save tracking data when order is saved (fallback for non-AJAX).
      */
     public function save_tracking_data( $order_id ) {
@@ -1882,6 +1913,10 @@ class FST_Order {
         $tracking_number = isset( $_POST['fst_tracking_number'] ) ? sanitize_text_field( $_POST['fst_tracking_number'] ) : '';
 
         if ( empty( $tracking_number ) ) {
+            return;
+        }
+
+        if ( is_wp_error( self::refuse_letter_barcode( $tracking_number ) ) ) {
             return;
         }
 
@@ -2020,7 +2055,7 @@ class FST_Order {
 
         foreach ( $shipments as $shipment ) {
             $color = FST_Carrier::get_status_color( $shipment->status );
-            $label = FST_Carrier::get_status_label( $shipment->status );
+            $label = FST_Carrier::get_status_label( $shipment->status, $shipment->carrier );
             echo '<span class="fst-status-badge-small" style="background-color:' . esc_attr( $color ) . ';color:#fff;padding:2px 8px;border-radius:3px;font-size:11px;display:inline-block;margin:1px 0;">';
             echo esc_html( $label );
             echo '</span> ';

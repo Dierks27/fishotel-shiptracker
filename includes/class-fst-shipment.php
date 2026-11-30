@@ -298,12 +298,13 @@ class FST_Shipment {
             // it is not left "active" pointing at nothing and the order can
             // get a new letter. Its serial stays used (never reissued
             // within 45 days).
-            $wpdb->update(
+            $voided = $wpdb->update(
                 $wpdb->prefix . 'fst_letters',
                 array( 'state' => 'voided', 'flag' => '', 'updated_at' => current_time( 'mysql' ) ),
                 array( 'shipment_id' => (int) $id )
             );
-            if ( class_exists( 'FST_Letters' ) ) {
+            // Only a row that still held a letter voids one (and says so).
+            if ( $voided && class_exists( 'FST_Letters' ) ) {
                 FST_Letters::log( sprintf( 'Letter shipment %d removed (order %d): its letter is voided.', (int) $id, (int) $removed->order_id ), 'notice' );
                 // An order already Shipped stays Shipped, with a note.
                 FST_Letters::note_void_after_shipped( wc_get_order( (int) $removed->order_id ), $removed->tracking_number );

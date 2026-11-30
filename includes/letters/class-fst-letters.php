@@ -55,10 +55,24 @@ class FST_Letters {
 
     /**
      * Hours after its final local scan (the sort at the customer's own post
-     * office) a letter counts as delivered for Auto-Complete Orders. The
-     * owner: "Mark it complete one day after its final local scan".
+     * office) a letter counts as delivered for Auto-Complete Orders, unless
+     * the Letters setting "likely delivered after N hours" says otherwise
+     * (complete_after_hours()). The owner: "Mark it complete one day after
+     * its final local scan".
      */
     const COMPLETE_AFTER_HOURS = 24;
+
+    /**
+     * A mailed letter that never gets a scan at the customer's post office
+     * (USPS scans off, or the letter was sorted by hand) counts as
+     * delivered this many days after it was mailed. Without it a fish +
+     * sticker order whose letter is never scanned would stay Shipped for
+     * ever (review, 30 Nov 2026).
+     */
+    const NO_SCAN_DELIVERED_DAYS = 7;
+
+    /** What the owner reads when USPS could not check an address (the reason is in the log). */
+    const ADDRESS_NOT_CHECKED = 'USPS could not check this address. You can still mail it: just make sure the address on the label looks right.';
 
     /** Order item meta the Sticker giveaway (FisHotel Misc) puts on its sticker lines: 'free' / 'extra'. */
     const STICKER_ITEM_META = '_fh_sticker';
@@ -150,15 +164,37 @@ class FST_Letters {
     public static function validate_barcode_settings() {
         $s = self::get_settings();
 
-        if ( ! preg_match( '/^\d{2}$/', $s['barcode_id'] ) || (int) $s['barcode_id'][1] > 4 ) {
-            return new WP_Error( 'fst_letter_barcode_id', 'Barcode ID must be 2 digits and the second digit must be 0-4 (normally "00").' );
+        // Every missing setting at once, so the owner goes to the settings once.
+        $missing = array();
+        if ( ! preg_match( '/^\d{3}$/', (string) $s['stid'] ) ) {
+            $missing['fst_letter_stid'] = 'Service Type ID (STID): type 310.';
         }
-        if ( ! preg_match( '/^\d{3}$/', $s['stid'] ) ) {
-            return new WP_Error( 'fst_letter_stid', 'Service Type ID (STID) is not set. Look it up in the current USPS STID table on PostalPro and enter it under ShipTracker > Settings > Letters.' );
+        if ( ! self::mid_length( $s['mid'] ) ) {
+            $missing['fst_letter_mid'] = 'Mailer ID: 9 digits starting with 9, or 6 digits (from the Business Customer Gateway).';
         }
-        $mid_len = self::mid_length( $s['mid'] );
-        if ( ! $mid_len ) {
-            return new WP_Error( 'fst_letter_mid', 'Mailer ID must be 9 digits starting with 9, or 6 digits starting with 0-8.' );
+        if ( ! preg_match( '/^\d{2}$/', (string) $s['barcode_id'] ) || (int) substr( (string) $s['barcode_id'], 1, 1 ) > 4 ) {
+            $missing['fst_letter_barcode_id'] = 'Barcode ID: type 00.';
+        }
+        if ( $missing ) {
+            return new WP_Error(
+                (string) key( $missing ),
+                'Fill in under ShipTracker > Settings > Letters: ' . implode( ' ', $missing )
+            );
+        }
+        return true;
+    }
+
+    /**
+     * A letter label is for a US address only: the barcode is a domestic
+     * one, the stamp a domestic Forever stamp (pure).
+     *
+     * @param array $address FST_Letter_Address::from_order() shape.
+     * @return true|WP_Error
+     */
+    public static function check_destination( array $address ) {
+        $country = isset( $address['country'] ) ? strtoupper( trim( (string) $address['country'] ) ) : '';
+        if ( '' !== $country && 'US' !== $country ) {
+            return new WP_Error( 'fst_letter_not_us', 'This order ships outside the US. USPS letter tracking works for US addresses only: mail this one with an international stamp, without a ShipTracker label.' );
         }
         return true;
     }
@@ -525,8 +561,12 @@ class FST_Letters {
                 ? sanitize_text_field( $args['contents'] )
                 : self::default_contents( $order );
 
-            // 1. Address → routing code.
+            // 1. Address → routing code. US addresses only.
             $address    = FST_Letter_Address::from_order( $order );
+            $domestic   = self::check_destination( $address );
+            if ( is_wp_error( $domestic ) ) {
+                return $domestic;
+            }
             $validation = FST_Letter_Address::validate( $address );
             self::log( sprintf(
                 'Order %d address validation: %s (routing %s) %s',
@@ -585,7 +625,7 @@ class FST_Letters {
 
             $note = sprintf( 'ShipTracker: USPS letter label created (%s). IMb %s.', $contents, $imb );
             if ( 'validated' !== $validation['status'] ) {
-                $note .= ' Address not fully validated: ' . $validation['message'];
+                $note .= ' ' . self::ADDRESS_NOT_CHECKED;
                 $order->update_meta_data( '_fst_letter_address_warning', $validation['message'] );
             } else {
                 $order->delete_meta_data( '_fst_letter_address_warning' );
@@ -641,7 +681,11 @@ class FST_Letters {
             global $wpdb;
             $wpdb->delete( FST_Shipment::events_table(), array( 'shipment_id' => $old->shipment_id ), array( '%d' ) );
             self::update( $new->id, array( 'shipment_id' => $old->shipment_id ) );
-            FST_Shipment::delete( $tmp_shipment_id );
+            // Straight out of the table: removing it the usual way would
+            // treat it as a letter being removed and note the NEW barcode
+            // as voided.
+            $wpdb->delete( FST_Shipment::events_table(), array( 'shipment_id' => $tmp_shipment_id ), array( '%d' ) );
+            $wpdb->delete( FST_Shipment::table(), array( 'id' => $tmp_shipment_id ), array( '%d' ) );
         }
 
         self::update( $old->id, array(
@@ -818,13 +862,29 @@ class FST_Letters {
         $current = self::get( $letter->id );
         self::update( $letter->id, array( 'print_count' => (int) ( $current ? $current->print_count : $letter->print_count ) + 1 ) );
 
-        if ( $first ) {
+        if ( $first && ! self::replaces_printed_letter( $letter ) ) {
             $order = wc_get_order( $letter->order_id );
             if ( $order ) {
                 self::apply_print_status( $order, $letter );
             }
         }
         return $first;
+    }
+
+    /**
+     * A regenerated or resent letter whose earlier letter was already
+     * printed: its own first print is, for the order, a reprint — the
+     * status rule ran at the earlier print and changes nothing now.
+     *
+     * @param object $letter
+     * @return bool
+     */
+    private static function replaces_printed_letter( $letter ) {
+        if ( empty( $letter->replaces ) ) {
+            return false;
+        }
+        $earlier = self::get( (int) $letter->replaces );
+        return $earlier && ! empty( $earlier->label_printed_at );
     }
 
     /**
@@ -893,6 +953,10 @@ class FST_Letters {
      * What's in the envelope, for email copy.
      */
     public static function default_contents( $order ) {
+        $stickers = $order ? (int) $order->get_meta( self::STICKER_META ) : 0;
+        if ( $stickers > 1 ) {
+            return 'stickers';
+        }
         return $order && $order->get_meta( self::STICKER_META ) ? 'sticker' : 'letter';
     }
 
@@ -964,7 +1028,7 @@ class FST_Letters {
         return array(
             'in_transit' => array(
                 'subject' => 'Your {letter_contents} is on its way!',
-                'body'    => "Hi {customer_name},\n\nYour {letter_contents} for order #{order_number} is in the mail! It's traveling by regular First-Class letter mail, which usually takes 2–5 business days.\n\n{tracking_progress}\n\nWe'll send you a note when it's close.",
+                'body'    => "Hi {customer_name},\n\nYour {letter_contents} for order #{order_number} is in the mail! It's traveling by regular First-Class letter mail, which usually takes 2–5 business days.\n\nLetters don't get step-by-step tracking like packages, so this may be the only update you get from us about it. If it hasn't turned up in a week or so, just reply to this email.",
             ),
             'out_for_delivery' => array(
                 'subject' => 'Your {letter_contents} has reached your local post office',
@@ -1130,36 +1194,77 @@ class FST_Letters {
     }
 
     /* ------------------------------------------------------------------
-     * "Delivered" for a letter: 24 hours after its final local scan
+     * "Delivered" for a letter: N hours after its final local scan, or,
+     * with no such scan, 7 days after it was mailed
      * ---------------------------------------------------------------- */
 
     /**
-     * When a letter counts as delivered: its final local scan + 24 hours.
+     * Hours after the final local scan a letter counts as delivered: the
+     * Letters setting "likely delivered after N hours" (24 by default), so
+     * the "should be in your mailbox" e-mail and the order's completion
+     * follow one number.
+     *
+     * @return int
+     */
+    public static function complete_after_hours() {
+        $hours = (int) self::setting( 'likely_delivered_hours' );
+        return $hours >= 1 ? $hours : self::COMPLETE_AFTER_HOURS;
+    }
+
+    /**
+     * When a letter counts as delivered: its final local scan + N hours.
      *
      * @param string $final_scan_at Site-time MySQL datetime ('' / null = none).
      * @return string Site-time MySQL datetime, '' when there is no final scan.
      */
     public static function complete_at( $final_scan_at ) {
         $t = self::to_time( $final_scan_at );
-        return $t ? gmdate( 'Y-m-d H:i:s', $t + self::COMPLETE_AFTER_HOURS * HOUR_IN_SECONDS ) : '';
+        return $t ? gmdate( 'Y-m-d H:i:s', $t + self::complete_after_hours() * HOUR_IN_SECONDS ) : '';
     }
 
     /**
-     * Whether a letter counts as delivered (pure): it reached the
-     * customer's local post office (At local post office / Likely
-     * delivered — a forwarded or returned letter is an Exception and never
-     * counts) and 24 hours have passed since its final local scan.
+     * When a letter counts as delivered (pure), '' for never:
+     *   - forwarded / returned (Exception), not mailed, or voided: never;
+     *   - a final local scan (the sort at the customer's own post office;
+     *     the status is then At local post office / Likely delivered):
+     *     N hours after it (complete_at());
+     *   - mailed but never scanned there (USPS scans off, or sorted by
+     *     hand): 7 days after it was mailed — only for the letter in use,
+     *     not one that was resent because it got lost.
+     *
+     * @param string $status        The letter's shipment status.
+     * @param string $final_scan_at Site-time MySQL datetime, '' for none.
+     * @param string $mailed_at     Site-time MySQL datetime, '' for not mailed.
+     * @param string $state         The letter's state (active / resent / voided).
+     * @return string Site-time MySQL datetime or ''.
+     */
+    public static function delivered_at( $status, $final_scan_at, $mailed_at = '', $state = 'active' ) {
+        $status = (string) $status;
+        if ( 'voided' === $state || ! in_array( $status, array( 'in_transit', 'out_for_delivery', 'likely_delivered' ), true ) ) {
+            return '';
+        }
+        if ( self::to_time( $final_scan_at ) ) {
+            return in_array( $status, self::DELIVERYISH_STATUSES, true ) ? self::complete_at( $final_scan_at ) : '';
+        }
+        $mailed = self::to_time( $mailed_at );
+        if ( $mailed && 'active' === $state ) {
+            return gmdate( 'Y-m-d H:i:s', $mailed + self::NO_SCAN_DELIVERED_DAYS * DAY_IN_SECONDS );
+        }
+        return '';
+    }
+
+    /**
+     * Whether a letter counts as delivered now (pure) — see delivered_at().
      *
      * @param string $status        The letter's shipment status.
      * @param string $final_scan_at Site-time MySQL datetime.
      * @param string $now           Site-time MySQL datetime.
+     * @param string $mailed_at     Site-time MySQL datetime ('' = not mailed).
+     * @param string $state         The letter's state.
      * @return bool
      */
-    public static function counts_as_delivered( $status, $final_scan_at, $now ) {
-        if ( ! in_array( (string) $status, self::DELIVERYISH_STATUSES, true ) ) {
-            return false;
-        }
-        $at = self::complete_at( $final_scan_at );
+    public static function counts_as_delivered( $status, $final_scan_at, $now, $mailed_at = '', $state = 'active' ) {
+        $at = self::delivered_at( $status, $final_scan_at, $mailed_at, $state );
         return '' !== $at && self::to_time( $now ) >= self::to_time( $at );
     }
 
@@ -1175,41 +1280,59 @@ class FST_Letters {
             return false;
         }
         $letter = self::get_by_shipment( (int) $shipment->id );
-        if ( ! $letter || empty( $letter->final_scan_at ) ) {
+        if ( ! $letter ) {
             return false;
         }
-        return self::counts_as_delivered( $shipment->status, $letter->final_scan_at, $now ? $now : current_time( 'mysql' ) );
+        return self::counts_as_delivered(
+            $shipment->status,
+            isset( $letter->final_scan_at ) ? $letter->final_scan_at : '',
+            $now ? $now : current_time( 'mysql' ),
+            isset( $letter->mailed_at ) ? $letter->mailed_at : '',
+            isset( $letter->state ) ? $letter->state : 'active'
+        );
     }
 
     /**
-     * The letter box's line, e.g. "Final local scan 11-30-26 2:14 PM —
-     * completes 12-01-26 2:14 PM".
+     * The letter box's line, e.g. "Final local scan 11-30-26 2:14 PM (post
+     * office time) — completes 12-01-26 2:14 PM", or, with no scan there,
+     * "No scan at the customer's post office yet — completes 12-07-26
+     * 2:14 PM (7 days after it was mailed)".
      *
-     * @param string $final_scan_at Site-time MySQL datetime.
+     * The scan time is the post office's own clock (IV-MTR gives local
+     * times); the 24 hours are counted on it as it is.
+     *
+     * @param string $final_scan_at Site-time MySQL datetime ('' = none).
      * @param string $now           Site-time MySQL datetime.
      * @param bool   $auto_complete Auto-Complete Orders is on.
-     * @return string '' when there is no final local scan.
+     * @param string $mailed_at     Site-time MySQL datetime ('' = not mailed).
+     * @return string '' when the letter is neither scanned there nor mailed.
      */
-    public static function completion_line( $final_scan_at, $now, $auto_complete ) {
-        $at = self::complete_at( $final_scan_at );
-        if ( '' === $at ) {
-            return '';
-        }
-        $fmt  = static function ( $mysql ) {
+    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '' ) {
+        $fmt = static function ( $mysql ) {
             return gmdate( 'm-d-y g:i A', self::to_time( $mysql ) );
         };
-        $line = 'Final local scan ' . $fmt( $final_scan_at ) . ' — ';
+        if ( self::to_time( $final_scan_at ) ) {
+            $at   = self::complete_at( $final_scan_at );
+            $line = 'Final local scan ' . $fmt( $final_scan_at ) . ' (post office time) — ';
+            $tail = '';
+        } elseif ( self::to_time( $mailed_at ) ) {
+            $at   = self::delivered_at( 'in_transit', '', $mailed_at, 'active' );
+            $line = 'No scan at the customer\'s post office yet — ';
+            $tail = sprintf( ' (%d days after it was mailed)', self::NO_SCAN_DELIVERED_DAYS );
+        } else {
+            return '';
+        }
         if ( self::to_time( $now ) >= self::to_time( $at ) ) {
-            return $line . 'counted as delivered ' . $fmt( $at );
+            return $line . 'counted as delivered ' . $fmt( $at ) . $tail;
         }
         if ( ! $auto_complete ) {
-            return $line . 'counts as delivered ' . $fmt( $at ) . ' (Auto-Complete Orders is off)';
+            return $line . 'counts as delivered ' . $fmt( $at ) . $tail . ' (Auto-Complete Orders is off)';
         }
-        return $line . 'completes ' . $fmt( $at );
+        return $line . 'completes ' . $fmt( $at ) . $tail;
     }
 
     /**
-     * A site-time MySQL datetime as a number (read as UTC, so the 24 hours
+     * A site-time MySQL datetime as a number (read as UTC, so the hours
      * are plain wall-clock hours of the site's own clock).
      */
     private static function to_time( $mysql ) {
@@ -1222,23 +1345,32 @@ class FST_Letters {
     }
 
     /**
-     * Cron: every letter whose 24 hours after its final local scan have
-     * just passed counts as delivered once (delivered_counted_at), and its
-     * order gets the Auto-Complete check.
+     * Cron: every letter that has just come to count as delivered (N hours
+     * after its final local scan, or 7 days after mailing with no such
+     * scan) is counted once (delivered_counted_at), and its order gets the
+     * Auto-Complete check.
      */
     public static function count_due_delivered() {
         global $wpdb;
         $letters   = self::table();
         $shipments = FST_Shipment::table();
-        $cutoff    = gmdate( 'Y-m-d H:i:s', self::to_time( current_time( 'mysql' ) ) - self::COMPLETE_AFTER_HOURS * HOUR_IN_SECONDS );
+        $now_t     = self::to_time( current_time( 'mysql' ) );
+        $cutoff    = gmdate( 'Y-m-d H:i:s', $now_t - self::complete_after_hours() * HOUR_IN_SECONDS );
+        $mailed_by = gmdate( 'Y-m-d H:i:s', $now_t - self::NO_SCAN_DELIVERED_DAYS * DAY_IN_SECONDS );
 
         $rows = $wpdb->get_results( $wpdb->prepare(
             "SELECT l.* FROM {$letters} l INNER JOIN {$shipments} s ON s.id = l.shipment_id
              WHERE l.state != 'voided' AND l.delivered_counted_at IS NULL
-             AND l.final_scan_at IS NOT NULL AND l.final_scan_at <= %s
-             AND s.status IN ('out_for_delivery','likely_delivered')
-             ORDER BY l.final_scan_at ASC LIMIT 100",
-            $cutoff
+             AND (
+                 ( l.final_scan_at IS NOT NULL AND l.final_scan_at <= %s
+                   AND s.status IN ('out_for_delivery','likely_delivered') )
+                 OR ( l.final_scan_at IS NULL AND l.state = 'active'
+                   AND l.mailed_at IS NOT NULL AND l.mailed_at <= %s
+                   AND s.status IN ('in_transit','out_for_delivery','likely_delivered') )
+             )
+             ORDER BY l.id ASC LIMIT 100",
+            $cutoff,
+            $mailed_by
         ) );
         foreach ( (array) $rows as $row ) {
             self::count_delivered( $row );
@@ -1246,32 +1378,53 @@ class FST_Letters {
     }
 
     /**
-     * One letter: if it counts as delivered now, keep the moment
-     * (final scan + 24 hours) and run the Auto-Complete check on its order.
+     * Why a letter counts as delivered, for order notes.
+     *
+     * @param object $letter
+     * @return string
+     */
+    public static function delivered_reason( $letter ) {
+        if ( $letter && self::to_time( isset( $letter->final_scan_at ) ? $letter->final_scan_at : '' ) ) {
+            return sprintf( '%d hours after its final local scan', self::complete_after_hours() );
+        }
+        return sprintf( '%d days after it was mailed, with no scan at the customer\'s post office', self::NO_SCAN_DELIVERED_DAYS );
+    }
+
+    /**
+     * One letter: if it counts as delivered now, keep the moment and run
+     * the Auto-Complete check on its order.
      *
      * @param object $letter Letter row.
      * @return string not_yet | completed | partial | off | status | closed | no_order
      */
     public static function count_delivered( $letter ) {
         $shipment = $letter ? FST_Shipment::get( (int) $letter->shipment_id ) : null;
-        if ( ! $shipment || ! self::counts_as_delivered( $shipment->status, $letter->final_scan_at, current_time( 'mysql' ) ) ) {
+        if ( ! $shipment ) {
+            return 'not_yet';
+        }
+        $final  = isset( $letter->final_scan_at ) ? $letter->final_scan_at : '';
+        $mailed = isset( $letter->mailed_at ) ? $letter->mailed_at : '';
+        $state  = isset( $letter->state ) ? $letter->state : 'active';
+        if ( ! self::counts_as_delivered( $shipment->status, $final, current_time( 'mysql' ), $mailed, $state ) ) {
             return 'not_yet';
         }
 
+        $why = self::delivered_reason( $letter );
         if ( empty( $letter->delivered_counted_at ) ) {
-            self::update( $letter->id, array( 'delivered_counted_at' => self::complete_at( $letter->final_scan_at ) ) );
-            self::log( sprintf( 'Letter %d (order %d) counts as delivered: 24 hours after its final local scan at %s.', (int) $letter->id, (int) $letter->order_id, $letter->final_scan_at ) );
+            self::update( $letter->id, array( 'delivered_counted_at' => self::delivered_at( $shipment->status, $final, $mailed, $state ) ) );
+            self::log( sprintf( 'Letter %d (order %d) counts as delivered: %s.', (int) $letter->id, (int) $letter->order_id, $why ) );
         }
 
         $tracker = ( function_exists( 'FST' ) && FST() && isset( FST()->tracker ) && FST()->tracker ) ? FST()->tracker : new FST_Tracker();
-        return $tracker->maybe_complete_for_letter( $shipment );
+        return $tracker->maybe_complete_for_letter( $shipment, $why );
     }
 
     /**
      * Letter shipments due for an IV-MTR poll.
      *
      * Cadence: unmailed labels every 6 h (to auto-detect mailing) for up to
-     * 30 days; mailed letters every polling interval; after 30 days daily.
+     * 30 days; mailed letters every polling interval; after 30 days daily;
+     * after 120 days (USPS keeps scans 120 days) never.
      *
      * @return array Shipment rows.
      */
@@ -1294,6 +1447,7 @@ class FST_Letters {
                  OR ( s.status != 'label_created' AND DATEDIFF(%s, COALESCE(l.mailed_at, s.created_at)) <= 30
                    AND ( s.last_checked IS NULL OR s.last_checked < DATE_SUB(%s, INTERVAL %d MINUTE) ) )
                  OR ( s.status != 'label_created' AND DATEDIFF(%s, COALESCE(l.mailed_at, s.created_at)) > 30
+                   AND DATEDIFF(%s, COALESCE(l.mailed_at, s.created_at)) <= 120
                    AND ( s.last_checked IS NULL OR s.last_checked < DATE_SUB(%s, INTERVAL 1 DAY) ) )
              )
              ORDER BY s.last_checked ASC
@@ -1301,7 +1455,7 @@ class FST_Letters {
             self::CARRIER,
             $now, $now,
             $now, $now, $interval,
-            $now, $now,
+            $now, $now, $now,
             $limit
         ) );
     }
@@ -1325,7 +1479,23 @@ class FST_Letters {
 
         $tracker = FST()->tracker ? FST()->tracker : new FST_Tracker();
         foreach ( $due as $shipment ) {
-            $tracker->poll_shipment( $shipment );
+            $result = $tracker->poll_shipment( $shipment );
+            if ( ! is_wp_error( $result ) ) {
+                continue;
+            }
+            $code = (string) $result->get_error_code();
+            if ( 0 !== strpos( $code, 'fst_ivmtr_' ) ) {
+                continue; // About this one letter only.
+            }
+            // A login / access problem is the same for every letter: stop
+            // here (one password login per run at most), and when USPS
+            // refused the login or the access, switch scans off until the
+            // owner tests the connection again.
+            if ( in_array( $code, array( 'fst_ivmtr_auth', 'fst_ivmtr_forbidden' ), true ) ) {
+                FST_IVMTR::mark_broken( $result );
+            }
+            self::log( sprintf( 'IV-MTR poll cycle stopped after letter shipment %d: %s', (int) $shipment->id, $result->get_error_message() ), 'warning' );
+            break;
         }
     }
 

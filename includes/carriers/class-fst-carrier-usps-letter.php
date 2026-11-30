@@ -6,7 +6,9 @@
  * status updates, status-change hook). Status mapping:
  *
  *   origin scans (cancellation / outgoing sort)        → in_transit
- *   destination processing or carrier-route/DPS sort   → out_for_delivery
+ *   destination processing (the regional plant)        → in_transit
+ *   carrier-route/DPS sort (the local post office)     → out_for_delivery
+ *                                                         ("At Local Post Office")
  *   carrier-route/DPS sort ("final") + no new scans for
  *   N hours (setting, default 24)                      → likely_delivered
  *
@@ -176,8 +178,10 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
                 }
                 break;
             case 'destination':
-                $result['status']        = 'out_for_delivery';
-                $result['status_detail'] = 'At the destination processing facility';
+                // The regional plant, not the customer's own post office yet:
+                // still In transit ("At local post office" is the final sort).
+                $result['status']        = 'in_transit';
+                $result['status_detail'] = 'At the USPS plant that serves your area';
                 break;
             case 'origin':
                 $result['status']        = 'in_transit';
@@ -277,7 +281,7 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
     private static function stage_status( $stage ) {
         $map = array(
             'origin'      => 'in_transit',
-            'destination' => 'out_for_delivery',
+            'destination' => 'in_transit',
             'final'       => 'out_for_delivery',
             'redirect'    => 'exception',
             'ignore'      => 'in_transit',
@@ -288,7 +292,7 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
     private static function describe( $scan, $stage ) {
         $labels = array(
             'origin'      => 'Processed at origin facility',
-            'destination' => 'Processed at destination facility',
+            'destination' => 'At the USPS plant that serves your area',
             'final'       => 'Sorted for carrier route',
             'redirect'    => 'Forwarded or returned by USPS',
             'ignore'      => 'Scanned by USPS',

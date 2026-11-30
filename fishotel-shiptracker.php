@@ -473,7 +473,7 @@ final class FisHotel_ShipTracker {
                         <?php endif; ?>
                     </td>
                     <td style="padding: 6px 4px; color: #666;">
-                        <?php echo esc_html( strtoupper( $ship->carrier ) ); ?>
+                        <?php echo esc_html( FST_Carrier::get_carrier_label( $ship->carrier ) ); ?>
                     </td>
                     <td style="padding: 6px 4px; color: #999; text-align: right;">
                         <?php echo $ship->delivered_date ? esc_html( date_i18n( 'M j', strtotime( $ship->delivered_date ) ) ) : '&mdash;'; ?>

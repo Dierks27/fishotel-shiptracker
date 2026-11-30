@@ -134,10 +134,19 @@ abstract class FST_Carrier {
     /**
      * Get the human-readable label for a status.
      *
+     * A USPS letter (carrier usps_letter) never goes "out for delivery":
+     * that status means its last scan was the sort at the customer's own
+     * post office, so letters show "At Local Post Office" (the word the
+     * letter e-mails and progress bar use).
+     *
      * @param string $status
+     * @param string $carrier Optional carrier slug of the row.
      * @return string
      */
-    public static function get_status_label( $status ) {
+    public static function get_status_label( $status, $carrier = '' ) {
+        if ( 'usps_letter' === $carrier && 'out_for_delivery' === $status ) {
+            return __( 'At Local Post Office', 'fishotel-shiptracker' );
+        }
         $labels = array(
             'unknown'              => __( 'Unknown', 'fishotel-shiptracker' ),
             'label_created'        => __( 'Label Created', 'fishotel-shiptracker' ),
@@ -153,6 +162,19 @@ abstract class FST_Carrier {
         );
 
         return isset( $labels[ $status ] ) ? $labels[ $status ] : ucwords( str_replace( '_', ' ', $status ) );
+    }
+
+    /**
+     * A carrier slug as people read it: "UPS", "USPS", "USPS letter".
+     *
+     * @param string $carrier
+     * @return string
+     */
+    public static function get_carrier_label( $carrier ) {
+        if ( 'usps_letter' === $carrier ) {
+            return __( 'USPS letter', 'fishotel-shiptracker' );
+        }
+        return strtoupper( (string) $carrier );
     }
 
     /**

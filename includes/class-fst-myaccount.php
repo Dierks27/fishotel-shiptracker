@@ -111,7 +111,7 @@ class FST_MyAccount {
      */
     private function render_shipment_card( $shipment, $number = 0 ) {
         $status       = $shipment->status;
-        $status_label = FST_Carrier::get_status_label( $status );
+        $status_label = FST_Carrier::get_status_label( $status, $shipment->carrier );
         $status_color = FST_Carrier::get_status_color( $status );
         $carrier      = strtoupper( $shipment->carrier );
         $tracking_num = $shipment->tracking_number;

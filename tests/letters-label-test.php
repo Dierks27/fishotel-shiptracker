@@ -139,6 +139,11 @@ if ( $ok ) {
     fst_assert_same( 1, preg_match( '/<div class="return">Test Shop<br>100 Test Lane<br>Sampleton MN 55555<\/div>/', $doc ), 'return address printed' );
     fst_assert_same( 1, preg_match( '/\.to \{ position: absolute; left: [0-9.]+in; bottom: ' . preg_quote( rtrim( rtrim( number_format( $layout['to']['bottom'], 4, '.', '' ), '0' ), '.' ), '/' ) . 'in; \}/', $doc ), 'address block placed as laid out (' . $layout['to']['bottom'] . ' in above the label bottom)' );
     fst_assert_same( true, $layout['to']['bottom'] >= 0.35, '... at least 0.35 in above the label bottom' );
+    fst_assert_same( 1, preg_match( '/\.return \{[^}]*white-space: normal;/', $doc ), 'a long return-address line wraps instead of being cut off (30 Nov review)' );
+    fst_assert_same( 0, preg_match( '/opener/', $doc ), 'a label opened by itself (Reprint link) refreshes no other page' );
+    $from_box = FST_Letters_Admin::label_document( array( 'layout' => $layout, 'return_lines' => $returns, 'to_lines' => $lines, 'svg' => '', 'order_ref' => '', 'title' => 't', 'toolbar' => '', 'auto_print' => true, 'reload_opener' => true ) );
+    fst_assert_same( 1, preg_match( "/window\.opener\.location\.reload\(\)/", $from_box ), 'opened from the order box: the label page refreshes the order page once the print is recorded (the order page never shows a status from before the print)' );
+    fst_assert_same( true, strpos( $from_box, 'window.opener.location.reload' ) < strpos( $from_box, 'window.print()' ), '... before the print dialog opens' );
     $evil = FST_Letters_Admin::label_document( array_merge( array( 'layout' => $layout, 'svg' => '', 'order_ref' => '', 'title' => 't', 'toolbar' => '', 'auto_print' => false ), array( 'return_lines' => array( '<b>x</b>' ), 'to_lines' => array( '<script>' ) ) ) );
     fst_assert_same( false, strpos( $evil, '<script>' ) !== false || strpos( $evil, '<b>x' ) !== false, 'text on the label is escaped' );
 }

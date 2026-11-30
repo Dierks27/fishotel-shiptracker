@@ -390,4 +390,80 @@ e2e( is_wp_error( $nb_add ) && 'fst_invalid_carrier' === $nb_add->get_error_code
 FST_Shipment::delete( $nb_letter->shipment_id );
 e2e( 'voided' === FST_Letters::get( $nb_letter->id )->state, 'removing the letter shipment voids the letter' );
 
+// ---------------------------------------------------------------------------
+// 10. 30 Nov reviews: no scans → delivered 7 days after mailing; Void notes;
+//     a pasted barcode; a USPS scan login that stops working.
+// ---------------------------------------------------------------------------
+$ago = function ( $days ) {
+    return gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - (int) round( $days * DAY_IN_SECONDS ) );
+};
+$fs_order  = e2e_order();
+$fs_letter = FST_Letters::get_or_create_for_order( $fs_order );
+FST_Letters::record_print( $fs_letter );
+e2e( 'shipped' === wc_get_order( $fs_order->get_id() )->get_status(), 'no-scan letter: Shipped at print' );
+FST_Letters::mark_mailed( $fs_letter->id, $ago( 6 ) );
+FST_Letters::count_due_delivered();
+e2e( 'shipped' === wc_get_order( $fs_order->get_id() )->get_status(), 'mailed 6 days ago, never scanned: not delivered yet' );
+FST_Letters::update( $fs_letter->id, array( 'mailed_at' => $ago( 7.1 ) ) );
+FST_Letters::count_due_delivered();
+e2e( 'completed' === wc_get_order( $fs_order->get_id() )->get_status(), 'mailed 7+ days ago, never scanned: counts as delivered, the sticker-only order completes (cron SQL on MySQL)' );
+e2e( '' !== (string) FST_Letters::get( $fs_letter->id )->delivered_counted_at, '... and the moment is kept' );
+
+// Fish box + sticker letter: the box is delivered, the letter is never scanned.
+$fb_order = e2e_order( '742 Example Ave', true, true ); // Sticker + a second line, which the box covers.
+$fb_items = array_keys( $fb_order->get_items() );
+$fb_letter = FST_Letters::get_or_create_for_order( $fb_order );
+$fb_box   = FST_Shipment::create( array( 'order_id' => $fb_order->get_id(), 'tracking_number' => '1ZE2EFISHBOX000001', 'carrier' => 'ups', 'status' => 'in_transit', 'line_item_ids' => wp_json_encode( array( (int) end( $fb_items ) ) ) ) );
+FST_Letters::record_print( $fb_letter );
+e2e( 'shipped' === wc_get_order( $fb_order->get_id() )->get_status(), 'fish box + sticker letter: Shipped at print' );
+FST_Letters::mark_mailed( $fb_letter->id, $ago( 8 ) );
+FST_Shipment::update( $fb_box, array( 'status' => 'delivered' ) );
+FST()->tracker->process_status_change_external( FST_Shipment::get( $fb_box ), 'in_transit', 'delivered' );
+FST_Letters::count_due_delivered();
+e2e( 'completed' === wc_get_order( $fb_order->get_id() )->get_status(), 'box delivered + letter mailed 8 days ago with no scans: the order completes (it used to stay Shipped)' );
+
+// Void & regenerate after Shipped: one "voided" note, naming the OLD barcode.
+$vd_order  = e2e_order();
+$vd_letter = FST_Letters::get_or_create_for_order( $vd_order );
+FST_Letters::record_print( $vd_letter );
+$vd_new    = FST_Letters::void_and_regenerate( $vd_letter->id );
+FST_Letters::record_print( $vd_new );
+$vd_notes  = wp_list_pluck( wc_get_order_notes( array( 'order_id' => $vd_order->get_id() ) ), 'content' );
+$voided    = preg_grep( '/was voided after/', $vd_notes );
+e2e( 1 === count( $voided ) && false !== strpos( implode( '', $voided ), $vd_letter->imb ) && false === strpos( implode( '', $voided ), $vd_new->imb ), 'Void & regenerate after Shipped: one "voided" note, naming the old barcode only' );
+e2e( 1 === count( preg_grep( '/label was printed/', $vd_notes ) ), '... and one "label was printed" note (the replacement\'s print adds none)' );
+e2e( null !== FST_Shipment::get( $vd_new->shipment_id ) && 1 === count( FST_Shipment::get_by_order( $vd_order->get_id() ) ), '... and the order still has one letter row' );
+
+// A letter barcode pasted into Add tracking.
+$pt = FST()->order->add_tracking( array( 'order_id' => $vd_order->get_id(), 'tracking_number' => $vd_new->imb, 'carrier' => 'auto', 'line_item_ids' => array_keys( $vd_order->get_items() ) ) );
+e2e( is_wp_error( $pt ) && 'fst_letter_barcode' === $pt->get_error_code(), 'a letter barcode pasted into Add tracking is refused' );
+$pt = FST()->order->add_tracking( array( 'order_id' => $vd_order->get_id(), 'tracking_number' => $vd_new->tracking_code, 'carrier' => 'auto', 'line_item_ids' => array_keys( $vd_order->get_items() ) ) );
+e2e( is_wp_error( $pt ) && 'fst_letter_barcode' === $pt->get_error_code(), '... and so is its 20-digit code (would have been a USPS package)' );
+
+// A USPS scan login that stops working: one try per cron run, then scans off.
+$lk_orders = array();
+for ( $i = 0; $i < 4; $i++ ) {
+    $lk_order = e2e_order();
+    $lk       = FST_Letters::get_or_create_for_order( $lk_order );
+    FST_Letters::mark_mailed( $lk->id, $ago( 1 ) );
+    FST_Shipment::update( $lk->shipment_id, array( 'last_checked' => null ) );
+}
+$s = get_option( 'fst_letter_settings' );
+$s['ivmtr_username'] = 'changed-elsewhere'; // The mock refuses any other user than bcguser.
+update_option( 'fst_letter_settings', $s );
+delete_transient( FST_IVMTR::TOKEN_TRANSIENT );
+delete_option( FST_IVMTR::REFRESH_OPTION );
+e2e( FST_IVMTR::is_ready(), 'before: scans on' );
+$GLOBALS['e2e_http'] = array();
+FST_Letters::run_cron();
+e2e( 1 === count( preg_grep( '/oauth\/authenticate/', $GLOBALS['e2e_http'] ) ), 'one cron run with 4+ open letters sends ONE password login, not one per letter' );
+e2e( ! FST_IVMTR::is_ready() && is_array( get_option( FST_IVMTR::BROKEN_OPTION ) ), 'scans switched off and the reason kept for the admin notice' );
+$GLOBALS['e2e_http'] = array();
+FST_Letters::run_cron();
+e2e( 0 === count( preg_grep( '/usps\.com/', $GLOBALS['e2e_http'] ) ), 'the next cron run sends nothing to USPS' );
+$s['ivmtr_username'] = 'bcguser';
+update_option( 'fst_letter_settings', $s );
+$t = FST_IVMTR::test_connection();
+e2e( ! is_wp_error( $t ) && FST_IVMTR::is_ready() && '' === get_option( FST_IVMTR::BROKEN_OPTION, '' ), 'after the login is fixed, Test IV-MTR connection turns scans back on and clears the notice' );
+
 echo $GLOBALS['e2e_fail'] ? "\n{$GLOBALS['e2e_fail']} FAILED\n" : "\nALL PASSED\n";

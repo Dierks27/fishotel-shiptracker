@@ -10,6 +10,9 @@ defined( 'ABSPATH' ) || exit;
 
 class FST_Letters_Admin {
 
+    /** Name of the browser tab the order box opens labels in (the label page refreshes the order page from it). */
+    const LABEL_WINDOW = 'fst-letter-label';
+
     public function __construct() {
         add_action( 'add_meta_boxes', array( $this, 'add_meta_box' ), 10, 2 );
 
@@ -102,11 +105,11 @@ class FST_Letters_Admin {
                 <div class="fst-letter-item" style="border:1px solid #e0e0e0;border-radius:4px;padding:8px;margin-bottom:8px;">
                     <div>
                         <span class="fst-status-badge" style="background-color:<?php echo esc_attr( FST_Carrier::get_status_color( $shipment->status ) ); ?>">
-                            <?php echo esc_html( FST_Carrier::get_status_label( $shipment->status ) ); ?>
+                            <?php echo esc_html( FST_Carrier::get_status_label( $shipment->status, $shipment->carrier ) ); ?>
                         </span>
                         <span style="font-size:11px;color:#666;margin-left:4px;"><?php echo esc_html( ucfirst( $letter->contents ) ); ?></span>
                         <?php if ( 'resent' === $letter->state ) : ?>
-                            <span style="font-size:11px;color:#999;">(<?php esc_html_e( 'resent', 'fishotel-shiptracker' ); ?>)</span>
+                            <span style="font-size:11px;color:#999;">(<?php esc_html_e( 'replaced by a resend', 'fishotel-shiptracker' ); ?>)</span>
                         <?php endif; ?>
                     </div>
                     <div style="font-family:monospace;font-size:11px;word-break:break-all;margin:4px 0;" title="<?php esc_attr_e( 'IMb (tracking code + routing code)', 'fishotel-shiptracker' ); ?>">
@@ -117,8 +120,7 @@ class FST_Letters_Admin {
                     <?php endif; ?>
                     <?php if ( 'validated' !== $letter->address_status ) : ?>
                         <div style="font-size:12px;color:#b32d2e;margin-top:4px;">
-                            &#9888; <?php esc_html_e( 'Address not fully validated:', 'fishotel-shiptracker' ); ?>
-                            <?php echo esc_html( $letter->address_message ); ?>
+                            &#9888; <?php echo esc_html( FST_Letters::ADDRESS_NOT_CHECKED ); ?>
                         </div>
                     <?php endif; ?>
                     <?php if ( $letter->mailed_at ) : ?>
@@ -128,22 +130,26 @@ class FST_Letters_Admin {
                         </div>
                     <?php endif; ?>
                     <?php
-                    $completion = isset( $letter->final_scan_at ) && 'exception' !== $shipment->status
-                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ) )
+                    // When the letter counts as delivered (and the order can complete).
+                    $completion = 'active' === $letter->state && in_array( $shipment->status, array( 'in_transit', 'out_for_delivery', 'likely_delivered' ), true )
+                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at )
                         : '';
                     if ( '' !== $completion ) :
                         ?>
                         <div class="fst-letter-completes" style="font-size:12px;color:#1d2327;margin-top:4px;"><?php echo esc_html( $completion ); ?></div>
                     <?php endif; ?>
+                    <?php if ( $letter->mailed_at && ! (int) $letter->scan_count && 'active' === $letter->state && ! FST_IVMTR::is_ready() ) : ?>
+                        <div style="font-size:11px;color:#666;margin-top:2px;"><?php esc_html_e( 'USPS scans are switched off (Settings > Letters), so no scans show here.', 'fishotel-shiptracker' ); ?></div>
+                    <?php endif; ?>
                     <?php if ( $letter->flag && ! $letter->flag_dismissed ) : ?>
                         <div style="font-size:12px;color:#b32d2e;margin-top:4px;font-weight:600;">
-                            <?php echo 'stale' === $letter->flag ? esc_html( sprintf( __( 'No delivery scan after %d+ days', 'fishotel-shiptracker' ), (int) FST_Letters::setting( 'stale_days' ) ) ) : esc_html__( 'No USPS scans yet', 'fishotel-shiptracker' ); ?>
+                            <?php echo 'stale' === $letter->flag ? esc_html( sprintf( __( 'No scan at the customer\'s post office after %d+ days', 'fishotel-shiptracker' ), (int) FST_Letters::setting( 'stale_days' ) ) ) : esc_html__( 'No USPS scans yet', 'fishotel-shiptracker' ); ?>
                         </div>
                     <?php endif; ?>
 
                     <?php if ( 'active' === $letter->state ) : ?>
                         <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px;">
-                            <a href="<?php echo esc_url( $label_url ); ?>" target="_blank" class="button button-small"><?php echo $letter->print_count ? esc_html__( 'Reprint label', 'fishotel-shiptracker' ) : esc_html__( 'Print label', 'fishotel-shiptracker' ); ?></a>
+                            <a href="<?php echo esc_url( $label_url ); ?>" target="<?php echo esc_attr( self::LABEL_WINDOW ); ?>" class="button button-small"><?php echo $letter->print_count ? esc_html__( 'Reprint label', 'fishotel-shiptracker' ) : esc_html__( 'Print label', 'fishotel-shiptracker' ); ?></a>
                             <?php if ( ! $letter->mailed_at ) : ?>
                                 <button type="button" class="button button-small button-primary fst-letter-action" data-action="fst_letter_mark_mailed" data-letter="<?php echo esc_attr( $letter->id ); ?>"><?php esc_html_e( 'Mark mailed', 'fishotel-shiptracker' ); ?></button>
                                 <button type="button" class="button button-small fst-letter-action" data-action="fst_letter_void" data-letter="<?php echo esc_attr( $letter->id ); ?>" data-confirm="<?php esc_attr_e( 'Void this barcode and assign a NEW serial? Throw away any labels already printed with the old barcode.', 'fishotel-shiptracker' ); ?>"><?php esc_html_e( 'Void & regenerate', 'fishotel-shiptracker' ); ?></button>
@@ -160,7 +166,7 @@ class FST_Letters_Admin {
                     <label for="fst-letter-contents" style="font-size:12px;"><?php esc_html_e( 'Contents (used in emails):', 'fishotel-shiptracker' ); ?></label>
                     <input type="text" id="fst-letter-contents" class="widefat" value="<?php echo esc_attr( FST_Letters::default_contents( $order ) ); ?>">
                 </p>
-                <button type="button" class="button <?php echo $is_sticker && ! $has_active ? 'button-primary' : ''; ?> widefat" id="fst-letter-create" <?php disabled( is_wp_error( $settings_ok ) ); ?>>
+                <button type="button" class="button <?php echo $is_sticker && ! $has_active ? 'button-primary' : ''; ?> widefat" id="fst-letter-create" <?php disabled( is_wp_error( $settings_ok ) ); ?><?php if ( $has_active ) : ?> data-confirm="<?php esc_attr_e( 'Make a SECOND letter with a new barcode for this order? Only for a second envelope. To replace a lost letter, use Resend.', 'fishotel-shiptracker' ); ?>"<?php endif; ?>>
                     <?php echo $has_active ? esc_html__( 'Create another letter', 'fishotel-shiptracker' ) : esc_html__( 'Print letter label', 'fishotel-shiptracker' ); ?>
                 </button>
             <?php endif; ?>
@@ -173,13 +179,40 @@ class FST_Letters_Admin {
                 if (!$box.length) return;
                 var orderId = $box.data('order-id');
                 var $msg = $('#fst-letter-message');
+                // The label opens in a tab with this name. The label page
+                // records the print (the first print may mark the order
+                // Shipped) and THEN refreshes this page, so this page never
+                // shows a status from before the print (an Update pressed on
+                // a stale page would put the order back).
+                var LABEL_WIN = '<?php echo esc_js( self::LABEL_WINDOW ); ?>';
 
                 function fail(m) { $msg.text(m || 'Request failed.').css('color', '#b32d2e').show(); }
 
+                function showLabel(win, url) {
+                    if (!win || win.closed) { win = window.open(url, LABEL_WIN); } else { win.location = url; }
+                    if (!win) {
+                        $msg.empty().css('color', '').append(
+                            document.createTextNode('Your browser blocked the label tab. '),
+                            $('<a target="_blank">').attr('href', url).text('Open the label'),
+                            document.createTextNode(', print it, then reload this page.')
+                        ).show();
+                        return;
+                    }
+                    $msg.text('The label opened in a new tab. This page refreshes by itself once the label has loaded.').css('color', '').show();
+                    // If the tab is closed before the label loads, refresh anyway.
+                    var waited = 0;
+                    var timer = setInterval(function () {
+                        waited += 500;
+                        if (win.closed || waited > 60000) { clearInterval(timer); window.location.reload(); }
+                    }, 500);
+                }
+
                 $('#fst-letter-create').on('click', function () {
                     var $btn = $(this);
-                    // Open the print window now (inside the click) so popup blockers allow it.
-                    var win = window.open('', '_blank');
+                    var confirmMsg = $btn.data('confirm');
+                    if (confirmMsg && !window.confirm(confirmMsg)) return;
+                    // Open the label tab now (inside the click) so popup blockers allow it.
+                    var win = window.open('', LABEL_WIN);
                     $btn.prop('disabled', true);
                     $msg.hide();
                     $.post(fst_admin.ajax_url, {
@@ -189,8 +222,7 @@ class FST_Letters_Admin {
                         contents: $('#fst-letter-contents').val()
                     }).done(function (r) {
                         if (r && r.success) {
-                            if (win) { win.location = r.data.label_url; } else { window.open(r.data.label_url, '_blank'); }
-                            window.location.reload();
+                            showLabel(win, r.data.label_url);
                         } else {
                             if (win) win.close();
                             fail(r && r.data && r.data.message);
@@ -207,6 +239,8 @@ class FST_Letters_Admin {
                     var $btn = $(this);
                     var confirmMsg = $btn.data('confirm');
                     if (confirmMsg && !window.confirm(confirmMsg)) return;
+                    var opensLabel = $btn.data('action') !== 'fst_letter_mark_mailed';
+                    var win = opensLabel ? window.open('', LABEL_WIN) : null;
                     $btn.prop('disabled', true);
                     $.post(fst_admin.ajax_url, {
                         action: $btn.data('action'),
@@ -214,13 +248,13 @@ class FST_Letters_Admin {
                         letter_id: $btn.data('letter')
                     }).done(function (r) {
                         if (r && r.success) {
-                            if (r.data && r.data.label_url) { window.open(r.data.label_url, '_blank'); }
-                            window.location.reload();
+                            if (r.data && r.data.label_url) { showLabel(win, r.data.label_url); } else { if (win) win.close(); window.location.reload(); }
                         } else {
+                            if (win) win.close();
                             fail(r && r.data && r.data.message);
                             $btn.prop('disabled', false);
                         }
-                    }).fail(function () { fail(); $btn.prop('disabled', false); });
+                    }).fail(function () { if (win) win.close(); fail(); $btn.prop('disabled', false); });
                 });
             });
         })(jQuery);
@@ -334,6 +368,21 @@ class FST_Letters_Admin {
             return;
         }
 
+        $broken = get_option( FST_IVMTR::BROKEN_OPTION, '' );
+        if ( is_array( $broken ) && ! empty( $broken['message'] ) ) {
+            ?>
+            <div class="notice notice-error" id="fst-ivmtr-broken">
+                <p><strong><?php esc_html_e( 'ShipTracker: the USPS scan login stopped working', 'fishotel-shiptracker' ); ?></strong></p>
+                <p><?php printf(
+                    esc_html__( 'On %1$s USPS refused the IV-MTR login (%2$s). Letter scans are switched off so the password is not tried again and again. Check the BCG password under ShipTracker > Settings > Letters, save it, then click "Test IV-MTR connection". Letters still work meanwhile: they count as delivered 7 days after you mark them mailed.', 'fishotel-shiptracker' ),
+                    esc_html( (string) $broken['at'] ),
+                    esc_html( (string) $broken['message'] )
+                ); ?>
+                <a href="<?php echo esc_url( admin_url( 'admin.php?page=fst-settings&tab=letters' ) ); ?>"><?php esc_html_e( 'Letter settings', 'fishotel-shiptracker' ); ?></a></p>
+            </div>
+            <?php
+        }
+
         $flags = FST_Letters::get_open_flags();
         if ( empty( $flags ) ) {
             return;
@@ -352,10 +401,10 @@ class FST_Letters_Admin {
                         <a href="<?php echo esc_url( $order->get_edit_order_url() ); ?>">#<?php echo esc_html( $order->get_order_number() ); ?></a>
                         <?php echo esc_html( $order->get_formatted_billing_full_name() ); ?> &mdash;
                         <?php if ( 'stale' === $letter->flag ) : ?>
-                            <?php printf( esc_html__( '%1$s mailed %2$s, no delivery scan after %3$d days.', 'fishotel-shiptracker' ), esc_html( ucfirst( $letter->contents ) ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $letter->mailed_at ) ) ), (int) FST_Letters::setting( 'stale_days' ) ); ?>
+                            <?php printf( esc_html__( '%1$s mailed %2$s, no scan at the customer\'s post office after %3$d days. Ask the customer; if it has not come, resend it.', 'fishotel-shiptracker' ), esc_html( ucfirst( $letter->contents ) ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $letter->mailed_at ) ) ), (int) FST_Letters::setting( 'stale_days' ) ); ?>
                             <button type="button" class="button button-small button-primary fst-flag-action" data-action="fst_letter_resend"><?php printf( esc_html__( 'Resend %s', 'fishotel-shiptracker' ), esc_html( $letter->contents ) ); ?></button>
                         <?php else : ?>
-                            <?php printf( esc_html__( 'mailed %1$s, no USPS scans after %2$d days (may have been hand-sorted).', 'fishotel-shiptracker' ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $letter->mailed_at ) ) ), (int) FST_Letters::setting( 'no_scan_days' ) ); ?>
+                            <?php printf( esc_html__( 'mailed %1$s, no USPS scans after %2$d days (it may have been sorted by hand). Nothing to do yet: if the customer says it has not come, use Resend on the order.', 'fishotel-shiptracker' ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $letter->mailed_at ) ) ), (int) FST_Letters::setting( 'no_scan_days' ) ); ?>
                         <?php endif; ?>
                         <button type="button" class="button button-small fst-flag-action" data-action="fst_letter_dismiss_flag"><?php esc_html_e( 'Dismiss', 'fishotel-shiptracker' ); ?></button>
                     </li>
@@ -367,7 +416,7 @@ class FST_Letters_Admin {
             $('#fst-letter-flags').on('click', '.fst-flag-action', function () {
                 var $btn = $(this), $li = $btn.closest('li');
                 if ($btn.data('action') === 'fst_letter_resend' && !window.confirm('<?php echo esc_js( __( 'Create a fresh letter with a new barcode and open its label?', 'fishotel-shiptracker' ) ); ?>')) return;
-                var win = $btn.data('action') === 'fst_letter_resend' ? window.open('', '_blank') : null;
+                var win = $btn.data('action') === 'fst_letter_resend' ? window.open('', '<?php echo esc_js( self::LABEL_WINDOW ); ?>') : null;
                 $btn.prop('disabled', true);
                 $.post(ajaxurl, {
                     action: $btn.data('action'),
@@ -566,7 +615,7 @@ class FST_Letters_Admin {
      * @param array $m {
      *     layout (label_layout()), return_lines, to_lines, svg (FST_IMb::render_svg()),
      *     order_ref ('#1234' or ''), title, toolbar (HTML, already escaped; '' for none),
-     *     auto_print (bool)
+     *     auto_print (bool), reload_opener (bool: refresh the order page that opened it)
      * }
      * @return string HTML document.
      */
@@ -583,7 +632,8 @@ class FST_Letters_Admin {
         $css .= '.page { width: ' . $in( $geo['page_w'] ) . '; height: ' . $in( $geo['page_h'] ) . '; position: relative; overflow: hidden; background: #fff; }' . "\n";
         $css .= '.box { width: ' . $in( $geo['box_w'] ) . '; height: ' . $in( $geo['box_h'] ) . '; position: absolute; top: 0; left: 0;'
             . ( $geo['rotate'] ? ' transform-origin: top left; transform: translateX(' . $in( $geo['page_w'] ) . ') rotate(90deg);' : '' ) . ' }' . "\n";
-        $css .= '.return { position: absolute; left: ' . $in( $l['return']['left'] ) . '; top: ' . $in( $l['return']['top'] ) . '; width: ' . $in( $l['return']['width'] ) . '; font-size: ' . (int) $l['return']['font_pt'] . 'pt; line-height: 1.2; color: #000; overflow: hidden; white-space: nowrap; }' . "\n";
+        // A long return line wraps onto the next line instead of being cut off.
+        $css .= '.return { position: absolute; left: ' . $in( $l['return']['left'] ) . '; top: ' . $in( $l['return']['top'] ) . '; width: ' . $in( $l['return']['width'] ) . '; font-size: ' . (int) $l['return']['font_pt'] . 'pt; line-height: 1.2; color: #000; white-space: normal; overflow-wrap: break-word; }' . "\n";
         if ( $l['ref'] ) {
             $css .= '.ref { position: absolute; left: ' . $in( $l['ref']['left'] ) . '; top: ' . $in( $l['ref']['top'] ) . '; font-size: ' . (int) $l['ref']['font_pt'] . 'pt; color: #000; white-space: nowrap; }' . "\n";
         }
@@ -614,6 +664,11 @@ class FST_Letters_Admin {
         }
         $html .= '<div class="to">' . $m['svg'] . '<div class="lines">' . implode( '<br>', array_map( $esc, $m['to_lines'] ) ) . "</div></div>\n";
         $html .= "</div>\n</div>\n";
+        if ( ! empty( $m['reload_opener'] ) ) {
+            // Opened from the order's letter box: the print is recorded (and
+            // the order status set) by now, so refresh the order page.
+            $html .= "<script>try { if (window.opener && !window.opener.closed && window.name === '" . self::LABEL_WINDOW . "') { window.opener.location.reload(); } } catch (e) {}</script>\n";
+        }
         if ( ! empty( $m['auto_print'] ) ) {
             $html .= "<script>window.addEventListener('load', function () { setTimeout(function () { window.print(); }, 300); });</script>\n";
         }
@@ -663,18 +718,13 @@ class FST_Letters_Admin {
     <button onclick="window.print()">Print</button>
     &nbsp;Print at <strong>100% / Actual size</strong>, margins none. The page is already the 4 × 6 label: tick nothing else.
     <?php if ( '4x6' === $s['label_size'] ) : ?>
-        <div>Stick it across a 5 × 7 envelope, 1/4 inch in from the top and right edges, and put the stamp in the dashed box.</div>
+        <div>It shows sideways here on purpose: that is how the printer feeds the 4-inch roll. Turn the printed label so the STAMP box is at the top right, then stick it across a 5 × 7 envelope, 1/4 inch in from the top and right edges, and put the stamp in the dashed box.</div>
     <?php endif; ?>
-    <div>Size: <?php echo esc_html( $s['label_size'] ); ?> &middot; <?php echo (int) $s['printer_dpi']; ?> dpi &middot;
-    IMb <?php echo esc_html( FST_IMb::format_human( $letter->tracking_code, $letter->routing_code, FST_Letters::mid_length( $s['mid'] ) ) ); ?></div>
+    <div>Check the first label: the barcode should measure 2 7/8 inches wide. If it is shorter, set Scale to 100% / Actual size in the print dialog.</div>
+    <div>Barcode <?php echo esc_html( FST_IMb::format_human( $letter->tracking_code, $letter->routing_code, '9' === substr( $letter->tracking_code, 5, 1 ) ? 9 : 6 ) ); ?></div>
     <?php if ( 'validated' !== $letter->address_status ) : ?>
-        <div class="warn">&#9888; Address not fully validated: <?php echo esc_html( $letter->address_message ); ?> The barcode uses a <?php echo strlen( $letter->routing_code ); ?>-digit routing code.</div>
+        <div class="warn">&#9888; <?php echo esc_html( FST_Letters::ADDRESS_NOT_CHECKED ); ?></div>
     <?php endif; ?>
-    <div>Other sizes:
-        <?php foreach ( array( '4x6' => '4×6 across a 5×7 envelope', '4x6_portrait' => '4×6 portrait', 'env10' => '#10 envelope' ) as $k => $lbl ) : ?>
-            <a href="<?php echo esc_url( add_query_arg( 'size', $k ) ); ?>"><?php echo esc_html( $lbl ); ?></a> &nbsp;
-        <?php endforeach; ?>
-    </div>
 </div>
         <?php
         $toolbar = ob_get_clean();
@@ -690,6 +740,7 @@ class FST_Letters_Admin {
             'title'        => sprintf( 'Letter label — order #%s', $order ? $order->get_order_number() : $letter->order_id ),
             'toolbar'      => $toolbar,
             'auto_print'   => true,
+            'reload_opener' => true,
         ) );
         exit;
     }
@@ -708,10 +759,11 @@ class FST_Letters_Admin {
             <p style="margin-top:0;"><strong><?php esc_html_e( 'Before the first letter (one-time USPS setup)', 'fishotel-shiptracker' ); ?></strong></p>
             <ol style="margin-bottom:0;">
                 <li><?php esc_html_e( 'Business Customer Gateway (gateway.usps.com): confirm your Mailer ID (MID) and CRID and enter them below. You probably have these already from the April 2026 USPS access-control setup.', 'fishotel-shiptracker' ); ?></li>
-                <li><?php esc_html_e( 'Look up the Service Type ID (STID) for single-piece First-Class Mail with IV-MTR tracking and no ACS in the current USPS STID table on PostalPro, and enter it below.', 'fishotel-shiptracker' ); ?></li>
-                <li><?php esc_html_e( 'In the BCG, add the Informed Visibility (IV-MTR) service for that MID and set up data access as described in the IV-MTR section below.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Type 310 as the Service Type ID (STID) below. (310 is USPS\'s code for a stamped First-Class letter that gets scans.)', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Optional, for scans: in the Business Customer Gateway add the "Informed Visibility" service for that Mailer ID, then enter the login in "USPS scans (IV-MTR)" at the bottom of this page.', 'fishotel-shiptracker' ); ?></li>
                 <li><?php esc_html_e( 'Postage is a normal Forever stamp. The barcode only tracks the letter. It does not pay postage.', 'fishotel-shiptracker' ); ?></li>
                 <li><?php esc_html_e( 'Mail 2 or 3 test letters to yourself first. Only tell customers their sticker is tracked once your test letters show scans here.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Never mail a label printed on a copy of this site (a test or staging copy): its barcode number may also be used here.', 'fishotel-shiptracker' ); ?></li>
             </ol>
         </div>
 
@@ -742,32 +794,39 @@ class FST_Letters_Admin {
             <tr>
                 <th scope="row"><label for="fst_letter_stid"><?php esc_html_e( 'Service Type ID (STID)', 'fishotel-shiptracker' ); ?></label></th>
                 <td><input type="text" id="fst_letter_stid" name="fst_letter[stid]" value="<?php echo esc_attr( $s['stid'] ); ?>" class="small-text" maxlength="3">
-                    <p class="description"><?php esc_html_e( 'Required, with deliberately no default. Use the current USPS STID table on PostalPro. In the table effective Jan 21, 2024 it is 310: First-Class Mail, "No Address Corrections – No Printed Endorsements", Basic/Nonautomation, with IV-MTR. Check the table again if USPS publishes a new one.', 'fishotel-shiptracker' ); ?></p></td>
+                    <p class="description"><?php esc_html_e( 'Type 310. It is USPS\'s code for a stamped First-Class letter with scans (USPS service type table of January 2024).', 'fishotel-shiptracker' ); ?></p>
+                    <?php if ( '' !== (string) $s['stid'] && '310' !== (string) $s['stid'] ) : ?>
+                        <p class="description" style="color:#b32d2e;font-weight:600;"><?php echo esc_html( sprintf( __( 'This is %s, not 310. Letters with another code may get no scans. Change it to 310 unless USPS told you otherwise.', 'fishotel-shiptracker' ), $s['stid'] ) ); ?></p>
+                    <?php endif; ?></td>
             </tr>
+        </table>
+
+        <h4 style="margin-bottom:0;"><?php esc_html_e( 'Leave these as they are', 'fishotel-shiptracker' ); ?></h4>
+        <table class="form-table">
             <tr>
                 <th scope="row"><label for="fst_letter_barcode_id"><?php esc_html_e( 'Barcode ID', 'fishotel-shiptracker' ); ?></label></th>
                 <td><input type="text" id="fst_letter_barcode_id" name="fst_letter[barcode_id]" value="<?php echo esc_attr( $s['barcode_id'] ); ?>" class="small-text" maxlength="2">
-                    <p class="description"><?php esc_html_e( '"00" for a normal letter with no OEL / presort sort code.', 'fishotel-shiptracker' ); ?></p></td>
+                    <p class="description"><?php esc_html_e( '00.', 'fishotel-shiptracker' ); ?></p></td>
             </tr>
             <tr>
                 <th scope="row"><?php esc_html_e( 'Serial counter', 'fishotel-shiptracker' ); ?></th>
                 <td>
                     <code><?php echo esc_html( FST_Letters::current_serial() ); ?></code>
-                    <span class="description"><?php printf( esc_html__( 'Last serial issued (%d-digit field). Increments atomically; serials never repeat within %d days.', 'fishotel-shiptracker' ), (int) FST_Letters::serial_length(), (int) FST_Letters::UNIQUENESS_DAYS ); ?></span>
+                    <span class="description"><?php printf( esc_html__( 'The number of the last letter barcode made. It goes up by one for each letter, and a number is never used twice within %d days.', 'fishotel-shiptracker' ), (int) FST_Letters::UNIQUENESS_DAYS ); ?></span>
                     <p style="margin-top:8px;">
                         <label><input type="checkbox" name="fst_letter_reset_confirm" value="1"> <?php esc_html_e( 'Reset counter to', 'fishotel-shiptracker' ); ?></label>
                         <input type="number" name="fst_letter_reset_value" min="0" class="small-text" style="width:120px;">
                     </p>
-                    <p class="description"><?php esc_html_e( 'Only needed if you change MIDs. Resets that would reuse a serial from the last 45 days are refused.', 'fishotel-shiptracker' ); ?></p>
+                    <p class="description"><?php esc_html_e( 'Only needed if you change Mailer IDs. A reset that would reuse a number from the last 45 days is refused.', 'fishotel-shiptracker' ); ?></p>
                 </td>
             </tr>
             <tr>
-                <th scope="row"><?php esc_html_e( 'Encoder self-test', 'fishotel-shiptracker' ); ?></th>
+                <th scope="row"><?php esc_html_e( 'Barcode check', 'fishotel-shiptracker' ); ?></th>
                 <td>
                     <?php if ( $self_test ) : ?>
-                        <span style="color:#1e7e34;font-weight:600;">&#10003; <?php esc_html_e( 'Matches all 4 USPS-B-3200 test vectors', 'fishotel-shiptracker' ); ?></span>
+                        <span style="color:#1e7e34;font-weight:600;">&#10003; <?php esc_html_e( 'Barcodes match USPS\'s own examples', 'fishotel-shiptracker' ); ?></span>
                     <?php else : ?>
-                        <span style="color:#b32d2e;font-weight:600;">&#10007; <?php esc_html_e( 'Encoder does NOT match the USPS test vectors — do not mail letters.', 'fishotel-shiptracker' ); ?></span>
+                        <span style="color:#b32d2e;font-weight:600;">&#10007; <?php esc_html_e( 'Barcodes do NOT match USPS\'s examples — do not mail letters.', 'fishotel-shiptracker' ); ?></span>
                     <?php endif; ?>
                 </td>
             </tr>
@@ -778,25 +837,28 @@ class FST_Letters_Admin {
             <tr>
                 <th scope="row"><label for="fst_letter_return_address"><?php esc_html_e( 'Return address', 'fishotel-shiptracker' ); ?></label></th>
                 <td><textarea id="fst_letter_return_address" name="fst_letter[return_address]" rows="4" class="regular-text"><?php echo esc_textarea( $s['return_address'] ); ?></textarea>
-                    <p class="description"><?php esc_html_e( 'Printed in the label\'s top-left corner. Leave it empty to use the shop name and the store address from WooCommerce > Settings > General.', 'fishotel-shiptracker' ); ?></p></td>
+                    <p class="description"><?php esc_html_e( 'Printed in the label\'s top-left corner. Leave it empty to use the shop name and the store address from WooCommerce > Settings > General. About 40 characters per line fit; a longer line goes onto the next line.', 'fishotel-shiptracker' ); ?></p></td>
             </tr>
             <tr>
                 <th scope="row"><label for="fst_letter_label_size"><?php esc_html_e( 'Label size', 'fishotel-shiptracker' ); ?></label></th>
                 <td>
                     <select id="fst_letter_label_size" name="fst_letter[label_size]">
                         <?php foreach ( array(
-                            '4x6'          => '4×6 thermal (RX106HD), across a 5×7 envelope',
-                            '4x6_portrait' => '4×6 thermal, portrait',
-                            'env10'        => '#10 envelope (print directly on the envelope)',
-                            'custom'       => 'Custom size (landscape layout)',
+                            '4x6'          => '4×6 label on a 5×7 envelope',
+                            '4x6_portrait' => '4×6 label, portrait',
+                            'env10'        => '#10 envelope (printed on it)',
+                            'custom'       => 'Custom size',
                         ) as $k => $lbl ) : ?>
                             <option value="<?php echo esc_attr( $k ); ?>" <?php selected( $s['label_size'], $k ); ?>><?php echo esc_html( $lbl ); ?></option>
                         <?php endforeach; ?>
                     </select>
+                    <span id="fst-letter-custom-size" <?php echo 'custom' === $s['label_size'] ? '' : 'style="display:none;"'; ?>>
                     &nbsp;<?php esc_html_e( 'Custom:', 'fishotel-shiptracker' ); ?>
                     <input type="number" step="0.125" min="3" max="12" name="fst_letter[label_custom_width]" value="<?php echo esc_attr( $s['label_custom_width'] ); ?>" class="small-text"> ×
                     <input type="number" step="0.125" min="2" max="12" name="fst_letter[label_custom_height]" value="<?php echo esc_attr( $s['label_custom_height'] ); ?>" class="small-text"> in
-                    <p class="description" id="fst-letter-placement"><?php esc_html_e( 'With the 4×6 label: stick it across a 5×7 envelope, the long way, 1/4 inch in from the envelope\'s top and right edges, and put the stamp in the dashed box at the label\'s top-right corner (the envelope\'s top-right corner).', 'fishotel-shiptracker' ); ?></p>
+                    </span>
+                    <script>jQuery(function ($) { $('#fst_letter_label_size').on('change', function () { $('#fst-letter-custom-size').toggle($(this).val() === 'custom'); }); });</script>
+                    <p class="description" id="fst-letter-placement"><?php esc_html_e( 'With the 4×6 label: stick it across a 5×7 envelope, the long way, 1/4 inch in from the envelope\'s top and right edges, and put the stamp in the dashed box at the label\'s top-right corner (the envelope\'s top-right corner). Print at 100% / Actual size: the barcode then measures 2 7/8 inches.', 'fishotel-shiptracker' ); ?></p>
                 </td>
             </tr>
             <tr>
@@ -815,21 +877,22 @@ class FST_Letters_Admin {
         <h3><?php esc_html_e( 'Tracking timing', 'fishotel-shiptracker' ); ?></h3>
         <table class="form-table">
             <tr>
-                <th scope="row"><label for="fst_letter_ld"><?php esc_html_e( '"Likely delivered" after', 'fishotel-shiptracker' ); ?></label></th>
-                <td><input type="number" id="fst_letter_ld" min="1" name="fst_letter[likely_delivered_hours]" value="<?php echo esc_attr( $s['likely_delivered_hours'] ); ?>" class="small-text"> <?php esc_html_e( 'hours with no new scans after the final carrier-route sort', 'fishotel-shiptracker' ); ?></td>
+                <th scope="row"><label for="fst_letter_ld"><?php esc_html_e( 'Count a letter as delivered', 'fishotel-shiptracker' ); ?></label></th>
+                <td><input type="number" id="fst_letter_ld" min="1" name="fst_letter[likely_delivered_hours]" value="<?php echo esc_attr( $s['likely_delivered_hours'] ); ?>" class="small-text"> <?php esc_html_e( 'hours after its last scan at the customer\'s post office', 'fishotel-shiptracker' ); ?>
+                    <p class="description"><?php printf( esc_html__( 'Then the "should be in your mailbox" e-mail goes out and, with Auto-Complete Orders on, the order can complete. A letter that never gets a scan there (scans off, or sorted by hand) counts as delivered %d days after you mark it mailed.', 'fishotel-shiptracker' ), (int) FST_Letters::NO_SCAN_DELIVERED_DAYS ); ?></p></td>
             </tr>
             <tr>
                 <th scope="row"><label for="fst_letter_ns"><?php esc_html_e( 'Flag "no scans" after', 'fishotel-shiptracker' ); ?></label></th>
-                <td><input type="number" id="fst_letter_ns" min="1" name="fst_letter[no_scan_days]" value="<?php echo esc_attr( $s['no_scan_days'] ); ?>" class="small-text"> <?php esc_html_e( 'days after mailing (admin only)', 'fishotel-shiptracker' ); ?></td>
+                <td><input type="number" id="fst_letter_ns" min="1" name="fst_letter[no_scan_days]" value="<?php echo esc_attr( $s['no_scan_days'] ); ?>" class="small-text"> <?php esc_html_e( 'days after mailing (a note for you, only while USPS scans are on)', 'fishotel-shiptracker' ); ?></td>
             </tr>
             <tr>
                 <th scope="row"><label for="fst_letter_stale"><?php esc_html_e( 'Offer "Resend" after', 'fishotel-shiptracker' ); ?></label></th>
-                <td><input type="number" id="fst_letter_stale" min="1" name="fst_letter[stale_days]" value="<?php echo esc_attr( $s['stale_days'] ); ?>" class="small-text"> <?php esc_html_e( 'days after mailing with no "local post office" or "likely delivered" status', 'fishotel-shiptracker' ); ?></td>
+                <td><input type="number" id="fst_letter_stale" min="1" name="fst_letter[stale_days]" value="<?php echo esc_attr( $s['stale_days'] ); ?>" class="small-text"> <?php esc_html_e( 'days after mailing with no scan at the customer\'s post office (only while USPS scans are on)', 'fishotel-shiptracker' ); ?></td>
             </tr>
         </table>
 
         <h3><?php esc_html_e( 'Letter emails', 'fishotel-shiptracker' ); ?></h3>
-        <p class="description"><?php esc_html_e( 'Letters use their own email copy. The order status: the first print of a letter label marks the order Shipped when every item on it has a shipment (otherwise it is left as it is). USPS never scans a letter as delivered, so a letter counts as delivered 24 hours after its last scan at the customer\'s local post office; with Auto-Complete Orders on, the order is then completed if everything else on it is delivered too. Shortcodes: {customer_name}, {order_number}, {letter_contents}, {tracking_progress}, {tracking_events}, {ship_date}. Leave blank for the default.', 'fishotel-shiptracker' ); ?></p>
+        <p class="description"><?php printf( esc_html__( 'Letters use their own email copy. The order status: the first print of a letter label marks the order Shipped when every item on it has a shipment (otherwise it is left as it is). USPS never scans a letter as delivered, so a letter counts as delivered %1$d hours after its last scan at the customer\'s post office, or %2$d days after you mark it mailed if it never gets one; with Auto-Complete Orders on, the order is then completed if everything else on it is delivered too. Shortcodes: {customer_name}, {order_number}, {letter_contents}, {tracking_progress}, {tracking_events}, {ship_date}. Leave blank for the default.', 'fishotel-shiptracker' ), (int) FST_Letters::complete_after_hours(), (int) FST_Letters::NO_SCAN_DELIVERED_DAYS ); ?></p>
         <table class="form-table">
             <?php
             $email_rows = array(

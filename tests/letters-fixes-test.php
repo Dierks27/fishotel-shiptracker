@@ -283,6 +283,9 @@ fst_assert( 1 === count( $GLOBALS['fst_mail'] ) && 'robin.example@example.com' =
 fst_assert( 0 === count( preg_grep( '/@/', $GLOBALS['fst_test_log'] ) ), 'the log names the order, not the e-mail address' );
 fst_assert( 1 === count( preg_grep( '/order 9001/', $GLOBALS['fst_test_log'] ) ), '… and says which order' );
 fst_assert( false === strpos( $mail['body'], '<b>Robin</b>' ) && false !== strpos( $mail['body'], '&lt;b&gt;Robin&lt;/b&gt; &amp; Co' ), "the customer's name is escaped in the e-mail body" );
+// The "mailed" e-mail has no progress bar since the 30 Nov review; the "should be in your mailbox" one does.
+FST_Letters::send_customer_email( $shipment, new FST_Test_Letter_Order(), 'likely_delivered', $letter );
+$mail = end( $GLOBALS['fst_mail'] );
 fst_assert( false !== strpos( $mail['body'], '<table role="presentation"' ), 'the progress bar is still real HTML' );
 
 $erasers = isset( $GLOBALS['fst_filters']['wp_privacy_personal_data_erasers'] ) ? $GLOBALS['fst_filters']['wp_privacy_personal_data_erasers'] : array();

@@ -193,17 +193,17 @@ fst_assert_same( true, fst_st_call( 'FST_Letters', 'counts_as_delivered', array(
 fst_assert_same( false, fst_st_call( 'FST_Letters', 'counts_as_delivered', array( 'exception', '2026-11-30 14:14:00', '2026-12-05 09:00:00' ) ), 'forwarded or returned, an Exception, never counts' );
 fst_assert_same( false, fst_st_call( 'FST_Letters', 'counts_as_delivered', array( 'in_transit', '', '2026-12-05 09:00:00' ) ), 'no final local scan: never' );
 fst_assert_same(
-    'Final local scan 11-30-26 2:14 PM — completes 12-01-26 2:14 PM',
+    'Final local scan 11-30-26 2:14 PM (post office time) — completes 12-01-26 2:14 PM',
     fst_st_call( 'FST_Letters', 'completion_line', array( '2026-11-30 14:14:00', '2026-12-01 09:00:00', true ) ),
     'the letter box says it plainly'
 );
 fst_assert_same(
-    'Final local scan 11-30-26 2:14 PM — counted as delivered 12-01-26 2:14 PM',
+    'Final local scan 11-30-26 2:14 PM (post office time) — counted as delivered 12-01-26 2:14 PM',
     fst_st_call( 'FST_Letters', 'completion_line', array( '2026-11-30 14:14:00', '2026-12-01 15:00:00', true ) ),
     'after the 24 hours'
 );
 fst_assert_same(
-    'Final local scan 11-30-26 2:14 PM — counts as delivered 12-01-26 2:14 PM (Auto-Complete Orders is off)',
+    'Final local scan 11-30-26 2:14 PM (post office time) — counts as delivered 12-01-26 2:14 PM (Auto-Complete Orders is off)',
     fst_st_call( 'FST_Letters', 'completion_line', array( '2026-11-30 14:14:00', '2026-12-01 09:00:00', false ) ),
     'with Auto-Complete Orders off'
 );

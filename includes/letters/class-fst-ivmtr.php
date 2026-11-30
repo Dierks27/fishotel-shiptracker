@@ -35,6 +35,9 @@ class FST_IVMTR {
     const TOKEN_TRANSIENT = 'fst_ivmtr_token';
     const REFRESH_OPTION  = 'fst_ivmtr_refresh';
 
+    /** Set when a working login stopped working: { message, at }. Read by the admin notice. */
+    const BROKEN_OPTION   = 'fst_ivmtr_broken';
+
     /** How many raw responses to log in full after setup (format check). */
     const RAW_LOG_COUNT = 5;
 
@@ -69,8 +72,18 @@ class FST_IVMTR {
         $method = sanitize_key( $in['ivmtr_method'] ?? 'none' );
         $user   = sanitize_text_field( $in['ivmtr_username'] ?? '' );
 
+        $method = in_array( $method, array( 'none', 'api' ), true ) ? $method : 'none';
+
+        // Typing a BCG username and password is choosing the API: switch it
+        // on in the same save (one round, not two). Off with a login that
+        // was already saved stays Off.
+        $typed_pw = isset( $in['ivmtr_password'] ) && '' !== (string) $in['ivmtr_password'];
+        if ( 'none' === $method && '' !== $user && $typed_pw && 'none' === ( $old['ivmtr_method'] ?? 'none' ) ) {
+            $method = 'api';
+        }
+
         $out = array(
-            'ivmtr_method'   => in_array( $method, array( 'none', 'api' ), true ) ? $method : 'none',
+            'ivmtr_method'   => $method,
             'ivmtr_username' => $user,
             'ivmtr_password' => $old['ivmtr_password'] ?? '',
         );
@@ -100,24 +113,22 @@ class FST_IVMTR {
     public static function render_settings_section( $s ) {
         $verified = ! empty( $s['ivmtr_verified_at'] );
         ?>
-        <h3><?php esc_html_e( 'IV-MTR scan data', 'fishotel-shiptracker' ); ?></h3>
+        <h3><?php esc_html_e( 'USPS scans (IV-MTR) — optional', 'fishotel-shiptracker' ); ?></h3>
         <div class="notice notice-info inline" style="margin:8px 0;padding:10px 14px;">
-            <p style="margin-top:0;"><strong><?php esc_html_e( 'How ShipTracker gets letter scans', 'fishotel-shiptracker' ); ?></strong></p>
-            <p><?php esc_html_e( 'ShipTracker uses the IV-MTR REST API: the cron job looks up each open letter by its IMb. You don\'t need a server, SFTP site, or IP allow-list. USPS also offers data feeds (online download, SFTP push, HTTPS push), but each one needs a server or has an undocumented push format, so they aren\'t used.', 'fishotel-shiptracker' ); ?></p>
+            <p style="margin-top:0;"><?php esc_html_e( 'Letters work without this: print, stick, stamp, "Mark mailed". With it, ShipTracker also shows where USPS last scanned each letter. Three steps:', 'fishotel-shiptracker' ); ?></p>
             <ol style="margin-bottom:0;">
-                <li><?php esc_html_e( 'In the Business Customer Gateway, add the "Informed Visibility" service for your MID. You need to be the BSA or a BSA Delegate. A BSA gets access right away. It\'s free.', 'fishotel-shiptracker' ); ?></li>
-                <li><?php esc_html_e( 'Enter that BCG username and password below. These are NOT the developers.usps.com Client ID/Secret from the Carriers tab. IV-MTR logs in with BCG credentials.', 'fishotel-shiptracker' ); ?></li>
-                <li><?php esc_html_e( 'Save, then click "Test IV-MTR connection". Letter polling stays off until this test passes from this server. (USPS changed IV-MTR API login in Aug–Sep 2026. If the test fails, call the IV Solutions Center at 1-800-238-3150, option 2, or email InformedVisibility@usps.gov and ask for the current IV-MTR API authentication method.)', 'fishotel-shiptracker' ); ?></li>
-                <li><?php esc_html_e( 'Without IV-MTR, letters still work. Use "Mark mailed" to send the "on its way" email. Only scan-driven statuses are skipped.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'In the Business Customer Gateway (gateway.usps.com), add the free "Informed Visibility" service for your Mailer ID.', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Type that Business Customer Gateway username and password below and click Save Changes. (Not the Client ID / Secret from the Carriers tab.)', 'fishotel-shiptracker' ); ?></li>
+                <li><?php esc_html_e( 'Click "Test IV-MTR connection". Scans start only once it says Connected. If it fails, call the USPS IV Solutions Center at 1-800-238-3150, option 2, and ask how to log in to the IV-MTR API (USPS changed it in Aug–Sep 2026).', 'fishotel-shiptracker' ); ?></li>
             </ol>
         </div>
         <table class="form-table">
             <tr>
-                <th scope="row"><label for="fst_ivmtr_method"><?php esc_html_e( 'Access method', 'fishotel-shiptracker' ); ?></label></th>
+                <th scope="row"><label for="fst_ivmtr_method"><?php esc_html_e( 'USPS scans', 'fishotel-shiptracker' ); ?></label></th>
                 <td>
                     <select id="fst_ivmtr_method" name="fst_letter[ivmtr_method]">
-                        <option value="none" <?php selected( $s['ivmtr_method'] ?? 'none', 'none' ); ?>><?php esc_html_e( 'Off (manual "Mark mailed" only)', 'fishotel-shiptracker' ); ?></option>
-                        <option value="api" <?php selected( $s['ivmtr_method'] ?? 'none', 'api' ); ?>><?php esc_html_e( 'IV-MTR API (BCG login)', 'fishotel-shiptracker' ); ?></option>
+                        <option value="none" <?php selected( $s['ivmtr_method'] ?? 'none', 'none' ); ?>><?php esc_html_e( 'Off (no scans; "Mark mailed" only)', 'fishotel-shiptracker' ); ?></option>
+                        <option value="api" <?php selected( $s['ivmtr_method'] ?? 'none', 'api' ); ?>><?php esc_html_e( 'On (IV-MTR API, Business Customer Gateway login)', 'fishotel-shiptracker' ); ?></option>
                     </select>
                 </td>
             </tr>
@@ -136,9 +147,9 @@ class FST_IVMTR {
                     <button type="button" class="button" id="fst_test_ivmtr"><?php esc_html_e( 'Test IV-MTR connection', 'fishotel-shiptracker' ); ?></button>
                     <span id="fst_test_ivmtr_result" style="margin-left:8px;">
                         <?php if ( $verified ) : ?>
-                            <span style="color:#1e7e34;">&#10003; <?php printf( esc_html__( 'Verified %s. Polling is on.', 'fishotel-shiptracker' ), esc_html( $s['ivmtr_verified_at'] ) ); ?></span>
+                            <span style="color:#1e7e34;">&#10003; <?php printf( esc_html__( 'Connected %s. Scans are on.', 'fishotel-shiptracker' ), esc_html( $s['ivmtr_verified_at'] ) ); ?></span>
                         <?php elseif ( self::is_configured() ) : ?>
-                            <span style="color:#b32d2e;"><?php esc_html_e( 'Not verified yet. Polling is off.', 'fishotel-shiptracker' ); ?></span>
+                            <span style="color:#b32d2e;"><?php esc_html_e( 'Not tested yet. Scans are off.', 'fishotel-shiptracker' ); ?></span>
                         <?php endif; ?>
                     </span>
                     <script>
@@ -156,10 +167,10 @@ class FST_IVMTR {
                 </td>
             </tr>
             <tr>
-                <th scope="row"><label for="fst_letter_opcode_map"><?php esc_html_e( 'Opcode overrides', 'fishotel-shiptracker' ); ?></label></th>
+                <th scope="row"><label for="fst_letter_opcode_map"><?php esc_html_e( 'Scan code overrides', 'fishotel-shiptracker' ); ?></label></th>
                 <td>
                     <textarea id="fst_letter_opcode_map" name="fst_letter[opcode_map]" rows="3" class="large-text code" placeholder="896=final&#10;893=destination"><?php echo esc_textarea( $s['opcode_map'] ?? '' ); ?></textarea>
-                    <p class="description"><?php esc_html_e( 'Optional. One "opcode=stage" per line. Stages: origin (picked up and cancelled), destination (at the post office near the customer), final (sorted for the mail carrier\'s route), redirect (being forwarded or sent back to you), ignore. Each scan is read by its opcode from the built-in list (IV-MTR Operation Codes List v11.2); only an opcode not on the list is read by its mail phase. Use this only if a real letter shows an unmapped opcode in the log.', 'fishotel-shiptracker' ); ?></p>
+                    <p class="description"><?php esc_html_e( 'Leave this empty. Only if the log names a scan code ShipTracker does not know: one "code=stage" per line (stages: origin, destination, final, redirect, ignore).', 'fishotel-shiptracker' ); ?></p>
                 </td>
             </tr>
         </table>
@@ -266,7 +277,13 @@ class FST_IVMTR {
      */
     public static function test_connection() {
         if ( ! self::is_configured() ) {
-            return new WP_Error( 'fst_ivmtr_not_configured', 'Choose "IV-MTR API", enter the BCG username and password, and Save first.' );
+            return new WP_Error( 'fst_ivmtr_not_configured', 'Enter the BCG username and password, and Save first.' );
+        }
+        // The test looks up a barcode under the shop's own Mailer ID: with
+        // no Mailer ID / STID saved it would prove nothing.
+        $barcode_ok = FST_Letters::validate_barcode_settings();
+        if ( is_wp_error( $barcode_ok ) ) {
+            return $barcode_ok;
         }
 
         delete_transient( self::TOKEN_TRANSIENT );
@@ -295,10 +312,34 @@ class FST_IVMTR {
         $settings['ivmtr_verified_at'] = current_time( 'mysql' );
         update_option( 'fst_letter_settings', $settings );
         update_option( 'fst_ivmtr_raw_log_remaining', self::RAW_LOG_COUNT, 'no' );
+        delete_option( self::BROKEN_OPTION );
 
         FST_Letters::log( 'IV-MTR connection verified. Letter polling enabled.', 'notice' );
 
-        return 'Connected: logged in and the piece API answered. Letter polling is now on.';
+        return 'Connected: USPS accepted the login. Letter scans are on.';
+    }
+
+    /**
+     * A login that worked has stopped working (password changed or
+     * expired, or the login lost access to the Mailer ID): switch letter
+     * scans off until "Test IV-MTR connection" passes again, so cron does
+     * not send the BCG password again and again (which could lock the
+     * account that holds the Mailer ID), and keep the reason for the
+     * admin notice.
+     *
+     * @param WP_Error $error
+     */
+    public static function mark_broken( $error ) {
+        $settings = get_option( 'fst_letter_settings', array() );
+        $settings = is_array( $settings ) ? $settings : array();
+        $settings['ivmtr_verified_at'] = '';
+        update_option( 'fst_letter_settings', $settings );
+        delete_transient( self::TOKEN_TRANSIENT );
+        delete_option( self::REFRESH_OPTION );
+
+        $message = is_wp_error( $error ) ? $error->get_error_message() : (string) $error;
+        update_option( self::BROKEN_OPTION, array( 'message' => $message, 'at' => current_time( 'mysql' ) ), 'no' );
+        FST_Letters::log( 'IV-MTR login stopped working; letter scans switched off until Test IV-MTR connection passes again: ' . $message, 'error' );
     }
 
     /* ------------------------------------------------------------------

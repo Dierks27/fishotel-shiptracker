@@ -368,8 +368,8 @@ class FST_Tracker {
 
     /**
      * Auto-Complete for an order whose USPS letter now counts as delivered
-     * (24 hours after its final local scan; FST_Letters::count_delivered(),
-     * from cron). The package rule, unchanged: "Auto-Complete Orders" on,
+     * (24 hours after its final local scan, or 7 days after mailing with no
+     * scan there; FST_Letters::count_delivered(), from cron). The package rule, unchanged: "Auto-Complete Orders" on,
      * the order not refunded / cancelled / failed, and EVERY line in a
      * delivered shipment (boxes delivered, letters past their 24 hours).
      * For a letter only a Processing or Shipped order is completed.
@@ -377,7 +377,8 @@ class FST_Tracker {
      * @param object $shipment The letter's shipment row.
      * @return string completed | partial | off | status | closed | no_order
      */
-    public function maybe_complete_for_letter( $shipment ) {
+    public function maybe_complete_for_letter( $shipment, $why = '' ) {
+        $why = '' !== $why ? $why : '24 hours after its final local scan';
         $order = wc_get_order( $shipment->order_id );
         if ( ! $order ) {
             return 'no_order';
@@ -395,14 +396,14 @@ class FST_Tracker {
         if ( $this->is_order_fully_delivered( $order ) ) {
             $order->update_status(
                 'completed',
-                'ShipTracker: every item delivered (the letter counts as delivered 24 hours after its final local scan) — order auto-completed.'
+                sprintf( 'ShipTracker: every item delivered (the letter counts as delivered %s) — order auto-completed.', $why )
             );
             $this->log( sprintf( 'Order %d auto-completed: letter %s counts as delivered', $shipment->order_id, $shipment->tracking_number ) );
             return 'completed';
         }
 
         $order->add_order_note(
-            'ShipTracker: the letter counts as delivered now (24 hours after its final local scan). Other items on this order are not delivered yet, so the order was not completed.',
+            sprintf( 'ShipTracker: the letter counts as delivered now (%s). Other items on this order are not delivered yet, so the order was not completed.', $why ),
             false
         );
         return 'partial';
