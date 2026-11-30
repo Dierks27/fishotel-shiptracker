@@ -930,7 +930,7 @@ class FST_Letters {
      * Every line of the order covered by a shipment row (boxes and letters)
      * — the same rule as adding tracking (FST_Order::is_order_fully_shipped()).
      */
-    private static function order_fully_covered( $order ) {
+    public static function order_fully_covered( $order ) {
         $service = ( function_exists( 'FST' ) && FST() && isset( FST()->order ) && FST()->order ) ? FST()->order : new FST_Order();
         return (bool) $service->is_order_fully_shipped( $order );
     }
@@ -1305,9 +1305,11 @@ class FST_Letters {
      * @param string $now           Site-time MySQL datetime.
      * @param bool   $auto_complete Auto-Complete Orders is on.
      * @param string $mailed_at     Site-time MySQL datetime ('' = not mailed).
+     * @param bool   $covered       Every item of the order has a shipment (else the
+     *                              order cannot complete by itself, and the line says so).
      * @return string '' when the letter is neither scanned there nor mailed.
      */
-    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '' ) {
+    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '', $covered = true ) {
         $fmt = static function ( $mysql ) {
             return gmdate( 'm-d-y g:i A', self::to_time( $mysql ) );
         };
@@ -1327,6 +1329,9 @@ class FST_Letters {
         }
         if ( ! $auto_complete ) {
             return $line . 'counts as delivered ' . $fmt( $at ) . $tail . ' (Auto-Complete Orders is off)';
+        }
+        if ( ! $covered ) {
+            return $line . 'counts as delivered ' . $fmt( $at ) . $tail . '. Other items on this order have no shipment, so the order will not complete by itself.';
         }
         return $line . 'completes ' . $fmt( $at ) . $tail;
     }

@@ -154,6 +154,11 @@ fst_assert_same(
     'with a final local scan: as before, and whose clock the time is'
 );
 fst_assert_same( '', fst_rv_call( 'FST_Letters', 'completion_line', array( '', '2026-12-06 09:00:00', true, '' ) ), 'not mailed: no line' );
+fst_assert_same(
+    'No scan at the customer\'s post office yet — counts as delivered 12-09-26 10:00 AM (7 days after it was mailed). Other items on this order have no shipment, so the order will not complete by itself.',
+    fst_rv_call( 'FST_Letters', 'completion_line', array( '', '2026-12-06 09:00:00', true, '2026-12-02 10:00:00', false ) ),
+    'medication the supplier ships + the sticker: the box does not promise the order completes'
+);
 
 // ---------------------------------------------------------------------------
 echo "\n2. One number for the hours after the final local scan\n";

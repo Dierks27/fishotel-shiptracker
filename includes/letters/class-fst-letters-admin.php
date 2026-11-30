@@ -132,7 +132,7 @@ class FST_Letters_Admin {
                     <?php
                     // When the letter counts as delivered (and the order can complete).
                     $completion = 'active' === $letter->state && in_array( $shipment->status, array( 'in_transit', 'out_for_delivery', 'likely_delivered' ), true )
-                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at )
+                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at, FST_Letters::order_fully_covered( $order ) )
                         : '';
                     if ( '' !== $completion ) :
                         ?>
@@ -376,7 +376,7 @@ class FST_Letters_Admin {
                 <p><?php printf(
                     esc_html__( 'On %1$s USPS refused the IV-MTR login (%2$s). Letter scans are switched off so the password is not tried again and again. Check the BCG password under ShipTracker > Settings > Letters, save it, then click "Test IV-MTR connection". Letters still work meanwhile: they count as delivered 7 days after you mark them mailed.', 'fishotel-shiptracker' ),
                     esc_html( (string) $broken['at'] ),
-                    esc_html( (string) $broken['message'] )
+                    esc_html( rtrim( (string) $broken['message'], '.' ) )
                 ); ?>
                 <a href="<?php echo esc_url( admin_url( 'admin.php?page=fst-settings&tab=letters' ) ); ?>"><?php esc_html_e( 'Letter settings', 'fishotel-shiptracker' ); ?></a></p>
             </div>
@@ -806,7 +806,7 @@ class FST_Letters_Admin {
             <tr>
                 <th scope="row"><label for="fst_letter_barcode_id"><?php esc_html_e( 'Barcode ID', 'fishotel-shiptracker' ); ?></label></th>
                 <td><input type="text" id="fst_letter_barcode_id" name="fst_letter[barcode_id]" value="<?php echo esc_attr( $s['barcode_id'] ); ?>" class="small-text" maxlength="2">
-                    <p class="description"><?php esc_html_e( '00.', 'fishotel-shiptracker' ); ?></p></td>
+                    <p class="description"><?php esc_html_e( 'Always 00.', 'fishotel-shiptracker' ); ?></p></td>
             </tr>
             <tr>
                 <th scope="row"><?php esc_html_e( 'Serial counter', 'fishotel-shiptracker' ); ?></th>
