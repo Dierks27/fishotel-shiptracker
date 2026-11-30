@@ -1102,7 +1102,8 @@ class FST_Order {
                     'id'            => $source->get_id(),
                     'number'        => (string) $source->get_order_number(),
                     'status'        => $source->get_status(),
-                    'line_items'    => $this->describe_line_items( $source, $source_rows ),
+                    // Coverage counts letters too (a letter covers its sticker lines).
+                    'line_items'    => $this->describe_line_items( $source, $source_all ),
                     'fully_shipped' => $this->is_order_fully_shipped( $source ),
                     'shipments'     => array_map( array( $this, 'summarize_shipment' ), $source_rows ),
                     'letters'       => array_map( array( $this, 'summarize_letter' ), FST_Shipment::only_letters( $source_all ) ),
@@ -1110,7 +1111,8 @@ class FST_Order {
             }
         }
 
-        $line_items = $this->describe_line_items( $order, $shipments );
+        // A letter covers its order's sticker lines, so they are not offered for a box.
+        $line_items = $this->describe_line_items( $order, array_merge( (array) $shipments, $this->get_order_letters( $order_id ) ) );
 
         // The next box: for a fulfillment the fish are on the source orders.
         $box_items = $line_items;
@@ -1325,10 +1327,14 @@ class FST_Order {
      * coverage, and every order item id must appear in at least one such
      * list. Empty order or no shipments → false.
      *
+     * USPS letter rows count like boxes: a letter lists its order's sticker
+     * lines (FST_Letters::letter_shipment_fields()). Public so the letter's
+     * first print applies this same rule (FST_Letters::apply_print_status()).
+     *
      * @param WC_Order $order
      * @return bool
      */
-    private function is_order_fully_shipped( $order ) {
+    public function is_order_fully_shipped( $order ) {
         $order_item_ids = array_keys( $order->get_items() );
         if ( empty( $order_item_ids ) ) {
             return false;

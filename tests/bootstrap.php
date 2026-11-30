@@ -19,6 +19,13 @@ if ( 'cli' !== PHP_SAPI ) {
 // Satisfy the `defined( 'ABSPATH' ) || exit;` guards in the plugin files.
 define( 'ABSPATH', dirname( __DIR__ ) . '/' );
 
+if ( ! defined( 'HOUR_IN_SECONDS' ) ) {
+    define( 'HOUR_IN_SECONDS', 3600 );
+}
+if ( ! defined( 'DAY_IN_SECONDS' ) ) {
+    define( 'DAY_IN_SECONDS', 86400 );
+}
+
 // ---------------------------------------------------------------------------
 // WordPress stubs.
 // ---------------------------------------------------------------------------
@@ -147,9 +154,27 @@ class WP_Error {
 
 class FST_Test_Order_Item {
     private $quantity;
+    private $meta;
+    private $product_id;
+    private $variation_id;
 
-    public function __construct( $quantity = 1 ) {
-        $this->quantity = $quantity;
+    public function __construct( $quantity = 1, array $meta = array(), $product_id = 0, $variation_id = 0 ) {
+        $this->quantity     = $quantity;
+        $this->meta         = $meta;
+        $this->product_id   = (int) $product_id;
+        $this->variation_id = (int) $variation_id;
+    }
+
+    public function get_meta( $key, $single = true ) {
+        return isset( $this->meta[ $key ] ) ? $this->meta[ $key ] : '';
+    }
+
+    public function get_product_id() {
+        return $this->product_id;
+    }
+
+    public function get_variation_id() {
+        return $this->variation_id;
     }
 
     public function get_name() {
@@ -173,6 +198,12 @@ class WC_Order {
 
     /** @var int How often save() ran. */
     public $saves = 0;
+
+    /** @var array item id => item meta (e.g. the Sticker giveaway's `_fh_sticker`). */
+    public $item_meta = array();
+
+    /** @var array item id => array( product id, variation id ). */
+    public $item_products = array();
 
     public function __construct( $id, array $item_ids = array(), array $meta = array(), $status = 'processing' ) {
         $this->id       = (int) $id;
@@ -204,7 +235,12 @@ class WC_Order {
     public function get_items() {
         $items = array();
         foreach ( $this->item_ids as $item_id ) {
-            $items[ $item_id ] = new FST_Test_Order_Item( isset( $this->quantities[ $item_id ] ) ? $this->quantities[ $item_id ] : 1 );
+            $items[ $item_id ] = new FST_Test_Order_Item(
+                isset( $this->quantities[ $item_id ] ) ? $this->quantities[ $item_id ] : 1,
+                isset( $this->item_meta[ $item_id ] ) ? $this->item_meta[ $item_id ] : array(),
+                isset( $this->item_products[ $item_id ] ) ? $this->item_products[ $item_id ][0] : 0,
+                isset( $this->item_products[ $item_id ] ) ? $this->item_products[ $item_id ][1] : 0
+            );
         }
         return $items;
     }
@@ -215,6 +251,22 @@ class WC_Order {
 
     public function set_status( $status, $note = '' ) {
         $this->status = $status;
+        if ( '' !== $note ) {
+            $this->status_notes[] = $note;
+        }
+    }
+
+    /** @var string[] The notes passed with set_status() / update_status(). */
+    public $status_notes = array();
+
+    public function update_status( $status, $note = '' ) {
+        $this->set_status( $status, $note );
+        $this->save();
+        return true;
+    }
+
+    public function has_status( $statuses ) {
+        return in_array( $this->status, (array) $statuses, true );
     }
 
     public function add_order_note( $note, $is_customer_note = false ) {

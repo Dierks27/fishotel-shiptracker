@@ -114,13 +114,25 @@ update_option( 'fst_letter_settings', array(
     'return_address' => "Test Shop\n100 Test Lane\nSampleton MN 55555",
 ) );
 
-function e2e_order( $street = '742 Example Ave', $sticker = true ) {
+function e2e_order( $street = '742 Example Ave', $sticker = true, $with_med = false ) {
     $o = wc_create_order();
     $p = new WC_Product_Simple();
-    $p->set_name( 'EA Sticker Pack' );
+    $p->set_name( 'Test Sticker' );
     $p->set_regular_price( '5' );
     $p->save();
-    $o->add_product( $p, 1 );
+    $item_id = $o->add_product( $p, 1 );
+    if ( $sticker && $item_id ) {
+        // A Sticker giveaway line (FisHotel Misc marks them with _fh_sticker).
+        wc_update_order_item_meta( $item_id, '_fh_sticker', 'free' );
+    }
+    if ( $with_med ) {
+        // A medication the supplier ships itself: no FisHotel shipment covers it.
+        $m = new WC_Product_Simple();
+        $m->set_name( 'Test Medication' );
+        $m->set_regular_price( '20' );
+        $m->save();
+        $o->add_product( $m, 1 );
+    }
     $o->set_billing_first_name( 'Robin' );
     $o->set_billing_last_name( 'Example' );
     $o->set_billing_email( 'customer@example.com' );
@@ -171,6 +183,23 @@ e2e( 'voided' === FST_Letters::get( $letter->id )->state, 'old letter marked voi
 e2e( FST_Shipment::get( $letter->shipment_id )->tracking_number === $new->imb, 'shipment tracking ID updated to the new IMb' );
 e2e( 1 === count( FST_Shipment::get_by_order( $order->get_id() ) ), 'order still has exactly one letter shipment' );
 $letter = $new;
+e2e( '[' . implode( ',', array_keys( wc_get_order( $order->get_id() )->get_items() ) ) . ']' === FST_Shipment::get( $letter->shipment_id )->line_item_ids, 'the letter row covers the order\'s sticker line' );
+
+// First print: a sticker-only order goes Processing → Shipped; a reprint changes nothing.
+e2e( true === FST_Letters::record_print( $letter ), 'first print' );
+e2e( 'shipped' === wc_get_order( $order->get_id() )->get_status(), 'sticker-only order marked Shipped at the first print (never Completed)' );
+$tmp = wc_get_order( $order->get_id() );
+$tmp->set_status( 'processing' );
+$tmp->save();
+e2e( false === FST_Letters::record_print( FST_Letters::get( $letter->id ) ), 'a reprint is not a first print' );
+e2e( 'processing' === wc_get_order( $order->get_id() )->get_status(), 'a reprint changes no status' );
+$tmp->set_status( 'shipped' );
+$tmp->save();
+
+$med_order  = e2e_order( '742 Example Ave', true, true );
+$med_letter = FST_Letters::get_or_create_for_order( $med_order );
+FST_Letters::record_print( $med_letter );
+e2e( 'processing' === wc_get_order( $med_order->get_id() )->get_status(), 'sticker + medication the supplier ships: left Processing at print' );
 
 // ---------------------------------------------------------------------------
 // 3. Mark mailed → In transit + "on its way" email.
@@ -180,7 +209,7 @@ e2e( true === $r, 'mark mailed' );
 $ship = FST_Shipment::get( $letter->shipment_id );
 e2e( 'in_transit' === $ship->status, 'status → In Transit after Mark mailed' );
 e2e( 1 === e2e_mail_count( 'customer@example.com', 'Your sticker is on its way' ), '"Your sticker is on its way!" email sent once' );
-e2e( 'processing' === wc_get_order( $order->get_id() )->get_status(), 'order status not changed by letter status' );
+e2e( 'shipped' === wc_get_order( $order->get_id() )->get_status(), 'a letter scan or Mark mailed does not change the order status' );
 
 // ---------------------------------------------------------------------------
 // 4. IV-MTR: not verified → no polling; verify → polling.
@@ -233,7 +262,9 @@ $ship = FST_Shipment::get( $letter->shipment_id );
 e2e( 'likely_delivered' === $ship->status, 'no scans for 24h+ after final sort → Likely Delivered' );
 e2e( 1 === e2e_mail_count( 'customer@example.com', 'should be in your mailbox' ), '"should be in your mailbox" email sent' );
 e2e( empty( $ship->delivered_date ), 'never recorded as delivered' );
-e2e( 'processing' === wc_get_order( $order->get_id() )->get_status(), 'order not auto-completed by a likely-delivered letter' );
+$counted = FST_Letters::get( $letter->id );
+e2e( ! empty( $counted->final_scan_at ) && FST_Letters::complete_at( $counted->final_scan_at ) === $counted->delivered_counted_at, 'counted as delivered 24 hours after the final local scan' );
+e2e( 'completed' === wc_get_order( $order->get_id() )->get_status(), 'sticker-only order auto-completed 24 hours after the final local scan (from cron)' );
 $all_mail = wp_list_pluck( $GLOBALS['e2e_mail'], 'subject' );
 e2e( 0 === count( preg_grep( '/delivered/i', $all_mail ) ), 'no email subject ever says "Delivered"' );
 

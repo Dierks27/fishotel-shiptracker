@@ -127,6 +127,14 @@ class FST_Letters_Admin {
                             &middot; <?php printf( esc_html( _n( '%d scan', '%d scans', (int) $letter->scan_count, 'fishotel-shiptracker' ) ), (int) $letter->scan_count ); ?>
                         </div>
                     <?php endif; ?>
+                    <?php
+                    $completion = isset( $letter->final_scan_at ) && 'exception' !== $shipment->status
+                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ) )
+                        : '';
+                    if ( '' !== $completion ) :
+                        ?>
+                        <div class="fst-letter-completes" style="font-size:12px;color:#1d2327;margin-top:4px;"><?php echo esc_html( $completion ); ?></div>
+                    <?php endif; ?>
                     <?php if ( $letter->flag && ! $letter->flag_dismissed ) : ?>
                         <div style="font-size:12px;color:#b32d2e;margin-top:4px;font-weight:600;">
                             <?php echo 'stale' === $letter->flag ? esc_html( sprintf( __( 'No delivery scan after %d+ days', 'fishotel-shiptracker' ), (int) FST_Letters::setting( 'stale_days' ) ) ) : esc_html__( 'No USPS scans yet', 'fishotel-shiptracker' ); ?>
@@ -670,7 +678,7 @@ class FST_Letters_Admin {
         </table>
 
         <h3><?php esc_html_e( 'Letter emails', 'fishotel-shiptracker' ); ?></h3>
-        <p class="description"><?php esc_html_e( 'Letters use their own email copy and never change the WooCommerce order status. Shortcodes: {customer_name}, {order_number}, {letter_contents}, {tracking_progress}, {tracking_events}, {ship_date}. Leave blank for the default.', 'fishotel-shiptracker' ); ?></p>
+        <p class="description"><?php esc_html_e( 'Letters use their own email copy. The order status: the first print of a letter label marks the order Shipped when every item on it has a shipment (otherwise it is left as it is). USPS never scans a letter as delivered, so a letter counts as delivered 24 hours after its last scan at the customer\'s local post office; with Auto-Complete Orders on, the order is then completed if everything else on it is delivered too. Shortcodes: {customer_name}, {order_number}, {letter_contents}, {tracking_progress}, {tracking_events}, {ship_date}. Leave blank for the default.', 'fishotel-shiptracker' ); ?></p>
         <table class="form-table">
             <?php
             $email_rows = array(

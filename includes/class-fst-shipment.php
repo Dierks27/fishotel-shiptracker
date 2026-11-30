@@ -305,6 +305,8 @@ class FST_Shipment {
             );
             if ( class_exists( 'FST_Letters' ) ) {
                 FST_Letters::log( sprintf( 'Letter shipment %d removed (order %d): its letter is voided.', (int) $id, (int) $removed->order_id ), 'notice' );
+                // An order already Shipped stays Shipped, with a note.
+                FST_Letters::note_void_after_shipped( wc_get_order( (int) $removed->order_id ), $removed->tracking_number );
             }
             return $deleted;
         }

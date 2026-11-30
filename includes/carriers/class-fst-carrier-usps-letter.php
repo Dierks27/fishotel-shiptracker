@@ -193,6 +193,32 @@ class FST_Carrier_USPS_Letter extends FST_Carrier {
     }
 
     /**
+     * The time of a letter's final local scan (pure): once the letter has
+     * reached the customer's local post office (a carrier-route / DPS sort,
+     * stage "final"), the latest scan of any kind — a later scan restarts
+     * the 24 hours before the letter counts as delivered. '' before that
+     * stage, and '' after a forward / return (PARS) scan, which stops it.
+     * The same reading as interpret()'s "likely delivered" clock.
+     *
+     * @param array $scans From FST_IVMTR::normalize_scans() (any order).
+     * @return string The scan's event_time (site time), or ''.
+     */
+    public static function final_scan_time( array $scans ) {
+        $best   = 'ignore';
+        $latest = null;
+        foreach ( $scans as $scan ) {
+            $stage = self::classify( isset( $scan['opcode'] ) ? (string) $scan['opcode'] : '', isset( $scan['mail_phase'] ) ? (string) $scan['mail_phase'] : '' );
+            if ( self::STAGE_RANK[ $stage ] > self::STAGE_RANK[ $best ] ) {
+                $best = $stage;
+            }
+            if ( null === $latest || (int) $scan['timestamp'] >= (int) $latest['timestamp'] ) {
+                $latest = $scan;
+            }
+        }
+        return ( 'final' === $best && $latest && ! empty( $latest['event_time'] ) ) ? (string) $latest['event_time'] : '';
+    }
+
+    /**
      * Stage for one scan. Overrides → built-in opcode table → mail phase.
      *
      * @param string $opcode

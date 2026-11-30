@@ -14,7 +14,16 @@
  * Package tracking never sees these rows: FST_Shipment::get_due_for_poll()
  * and the analytics queries exclude carrier 'usps_letter', and
  * FST_Tracker::process_status_change() hands letter status changes to
- * FST_Letters::handle_status_change() (letter emails, no order-status moves).
+ * FST_Letters::handle_status_change() (letter emails).
+ *
+ * The order status (the owner's rule): a letter row covers its order's
+ * sticker lines (line_item_ids), so it counts toward coverage like a box.
+ * The FIRST print of its label applies the coverage rule add-tracking uses
+ * (every line covered and Processing → Shipped, never Completed; else a
+ * note) — record_print() / apply_print_status(). A letter counts as
+ * delivered 24 hours after its final local scan (no USPS "delivered" scan
+ * exists for a stamped letter) and then the existing Auto-Complete rule
+ * runs from cron — count_delivered() / FST_Tracker::maybe_complete_for_letter().
  *
  * @package FisHotel_ShipTracker
  */
@@ -43,6 +52,19 @@ class FST_Letters {
 
     /** Letter statuses that count as "delivery-ish" for the 14-day check. */
     const DELIVERYISH_STATUSES = array( 'out_for_delivery', 'likely_delivered' );
+
+    /**
+     * Hours after its final local scan (the sort at the customer's own post
+     * office) a letter counts as delivered for Auto-Complete Orders. The
+     * owner: "Mark it complete one day after its final local scan".
+     */
+    const COMPLETE_AFTER_HOURS = 24;
+
+    /** Order item meta the Sticker giveaway (FisHotel Misc) puts on its sticker lines: 'free' / 'extra'. */
+    const STICKER_ITEM_META = '_fh_sticker';
+
+    /** The Sticker giveaway's settings option (its sticker designs: `sticker_product_ids`). */
+    const STICKER_SETTINGS_OPTION = 'fishotel_sticker_giveaway_settings';
 
     /* ------------------------------------------------------------------
      * Bootstrapping
@@ -536,14 +558,7 @@ class FST_Letters {
             self::log( sprintf( 'IMb built for order %d: %s', $order_id, FST_IMb::format_human( $tracking_code, $routing, self::mid_length( $s['mid'] ) ) ) );
 
             // 4. Shipment row (status Label Created, tracking ID = IMb).
-            $shipment_id = FST_Shipment::create( array(
-                'order_id'        => $order_id,
-                'tracking_number' => $imb,
-                'carrier'         => self::CARRIER,
-                'status'          => 'label_created',
-                'status_detail'   => 'Letter label created — not mailed yet',
-                'ship_date'       => null,
-            ) );
+            $shipment_id = FST_Shipment::create( self::letter_shipment_fields( $order, $imb ) );
             if ( ! $shipment_id ) {
                 return new WP_Error( 'fst_letter_shipment', 'Could not create the ShipTracker shipment.' );
             }
@@ -637,6 +652,7 @@ class FST_Letters {
 
         self::log( sprintf( 'Letter %d voided (IMb %s) and regenerated as letter %d (IMb %s) by user %d', $old->id, $old->imb, $new->id, $new->imb, get_current_user_id() ), 'notice' );
         $order->add_order_note( sprintf( 'ShipTracker: letter barcode %s voided and regenerated as %s.', $old->imb, $new->imb ), false );
+        self::note_void_after_shipped( $order, $old->imb );
 
         return self::get( $new->id );
     }
@@ -719,13 +735,158 @@ class FST_Letters {
     }
 
     /**
-     * Record that a label was printed (count + timestamp).
+     * The wp_fst_shipments row of a new letter: Label Created, the barcode
+     * as tracking number, and the order's sticker lines as its
+     * line_item_ids, so the letter covers them like a box covers its
+     * items. An order with no sticker line gets an empty list (covers
+     * nothing), never NULL (which would read as "every item").
+     *
+     * @param WC_Order $order
+     * @param string   $imb   Full barcode digits.
+     * @return array
+     */
+    public static function letter_shipment_fields( $order, $imb ) {
+        return array(
+            'order_id'        => $order->get_id(),
+            'tracking_number' => $imb,
+            'carrier'         => self::CARRIER,
+            'status'          => 'label_created',
+            'status_detail'   => 'Letter label created — not mailed yet',
+            'ship_date'       => null,
+            'line_item_ids'   => wp_json_encode( self::sticker_line_item_ids( $order ) ),
+        );
+    }
+
+    /**
+     * The order's sticker lines: the Sticker giveaway's lines (item meta
+     * `_fh_sticker` = 'free' or 'extra'), and any line of a sticker design
+     * from the giveaway's pool bought as a product. Filter
+     * `fst_letter_line_item_ids` ( $ids, $order ) may change the list.
+     *
+     * @param WC_Order $order
+     * @return int[] Item ids, in order.
+     */
+    public static function sticker_line_item_ids( $order ) {
+        $pool     = array();
+        $settings = get_option( self::STICKER_SETTINGS_OPTION, array() );
+        if ( is_array( $settings ) && ! empty( $settings['sticker_product_ids'] ) ) {
+            $pool = array_values( array_filter( array_map( 'absint', (array) $settings['sticker_product_ids'] ) ) );
+        }
+
+        $ids = array();
+        foreach ( (array) $order->get_items() as $item_id => $item ) {
+            if ( ! is_object( $item ) ) {
+                continue;
+            }
+            $kind = method_exists( $item, 'get_meta' ) ? (string) $item->get_meta( self::STICKER_ITEM_META, true ) : '';
+            $is   = in_array( $kind, array( 'free', 'extra' ), true );
+            if ( ! $is && $pool ) {
+                $product   = method_exists( $item, 'get_product_id' ) ? (int) $item->get_product_id() : 0;
+                $variation = method_exists( $item, 'get_variation_id' ) ? (int) $item->get_variation_id() : 0;
+                $is        = ( $product && in_array( $product, $pool, true ) ) || ( $variation && in_array( $variation, $pool, true ) );
+            }
+            if ( $is ) {
+                $ids[] = (int) $item_id;
+            }
+        }
+
+        $ids = apply_filters( 'fst_letter_line_item_ids', $ids, $order );
+        return array_values( array_unique( array_map( 'absint', (array) $ids ) ) );
+    }
+
+    /**
+     * Record that a label was printed (count + first-print time). The first
+     * print of a letter applies the order-status rule (apply_print_status());
+     * a reprint changes nothing.
+     *
+     * The first print is found with one conditional UPDATE (label_printed_at
+     * IS NULL), so two print windows opened at once cannot both be "first".
+     *
+     * @param object $letter Letter row.
+     * @return bool True when this was the first print.
      */
     public static function record_print( $letter ) {
-        self::update( $letter->id, array(
-            'label_printed_at' => current_time( 'mysql' ),
-            'print_count'      => (int) $letter->print_count + 1,
-        ) );
+        global $wpdb;
+        $now   = current_time( 'mysql' );
+        $first = $wpdb->update(
+            self::table(),
+            array( 'label_printed_at' => $now, 'updated_at' => $now ),
+            array( 'id' => (int) $letter->id, 'label_printed_at' => null )
+        );
+        $first = 1 === (int) $first;
+
+        $current = self::get( $letter->id );
+        self::update( $letter->id, array( 'print_count' => (int) ( $current ? $current->print_count : $letter->print_count ) + 1 ) );
+
+        if ( $first ) {
+            $order = wc_get_order( $letter->order_id );
+            if ( $order ) {
+                self::apply_print_status( $order, $letter );
+            }
+        }
+        return $first;
+    }
+
+    /**
+     * The order status at a letter's first print — the coverage rule
+     * add-tracking uses for a box (FST_Order::is_order_fully_shipped()):
+     *   - Processing and every line covered by a shipment (boxes + letters)
+     *     → Shipped (never Completed), with a note;
+     *   - Processing and a line not covered (e.g. medication the supplier
+     *     ships itself) → left alone, with a short note;
+     *   - any other status → left alone (as add-tracking does).
+     *
+     * @param WC_Order $order
+     * @param object   $letter Letter row.
+     * @return string shipped | partial | unchanged
+     */
+    public static function apply_print_status( $order, $letter ) {
+        $what = self::contents_phrase( $letter );
+
+        if ( 'processing' !== $order->get_status() ) {
+            return 'unchanged';
+        }
+
+        if ( self::order_fully_covered( $order ) ) {
+            $order->set_status( 'shipped', sprintf( 'ShipTracker: the %s label was printed, and every item on the order now has a shipment.', $what ) );
+            $order->save();
+            self::log( sprintf( 'Order %d marked Shipped at the first print of letter %d.', $order->get_id(), (int) $letter->id ) );
+            return 'shipped';
+        }
+
+        $order->add_order_note( sprintf( 'ShipTracker: the %s label was printed. Other items on this order are not marked shipped yet, so the order status was left as it is.', $what ), false );
+        return 'partial';
+    }
+
+    /**
+     * "sticker letter" / "letter" for notes.
+     */
+    private static function contents_phrase( $letter ) {
+        $contents = $letter && isset( $letter->contents ) ? strtolower( trim( (string) $letter->contents ) ) : '';
+        return ( '' === $contents || 'letter' === $contents ) ? 'letter' : $contents . ' letter';
+    }
+
+    /**
+     * Every line of the order covered by a shipment row (boxes and letters)
+     * — the same rule as adding tracking (FST_Order::is_order_fully_shipped()).
+     */
+    private static function order_fully_covered( $order ) {
+        $service = ( function_exists( 'FST' ) && FST() && isset( FST()->order ) && FST()->order ) ? FST()->order : new FST_Order();
+        return (bool) $service->is_order_fully_shipped( $order );
+    }
+
+    /**
+     * A note when a letter is voided or removed after its order went
+     * Shipped (or Completed): the status is left alone.
+     *
+     * @param WC_Order $order
+     * @param string   $imb
+     */
+    public static function note_void_after_shipped( $order, $imb ) {
+        if ( ! $order || ! $order->has_status( array( 'shipped', 'completed' ) ) ) {
+            return;
+        }
+        $order->add_order_note( sprintf( 'ShipTracker: letter barcode %s was voided after the order was marked %s. The order status was left as it is.', $imb, 'completed' === $order->get_status() ? 'Completed' : 'Shipped' ), false );
     }
 
     /**
@@ -743,7 +904,10 @@ class FST_Letters {
      * Side effects for a letter status change. Called by FST_Tracker for
      * usps_letter shipments instead of the package path, and by mark_mailed().
      *
-     * Letters never change the WooCommerce order status and never say "Delivered".
+     * A scan never changes the WooCommerce order status here: the status
+     * moves at the first print (apply_print_status()) and, 24 hours after
+     * the final local scan, through count_delivered() from cron. Letters
+     * never say "Delivered".
      *
      * @param object $shipment
      * @param string $old_status
@@ -962,6 +1126,145 @@ class FST_Letters {
     public static function run_cron() {
         self::poll_due_letters();
         self::check_flags();
+        self::count_due_delivered();
+    }
+
+    /* ------------------------------------------------------------------
+     * "Delivered" for a letter: 24 hours after its final local scan
+     * ---------------------------------------------------------------- */
+
+    /**
+     * When a letter counts as delivered: its final local scan + 24 hours.
+     *
+     * @param string $final_scan_at Site-time MySQL datetime ('' / null = none).
+     * @return string Site-time MySQL datetime, '' when there is no final scan.
+     */
+    public static function complete_at( $final_scan_at ) {
+        $t = self::to_time( $final_scan_at );
+        return $t ? gmdate( 'Y-m-d H:i:s', $t + self::COMPLETE_AFTER_HOURS * HOUR_IN_SECONDS ) : '';
+    }
+
+    /**
+     * Whether a letter counts as delivered (pure): it reached the
+     * customer's local post office (At local post office / Likely
+     * delivered — a forwarded or returned letter is an Exception and never
+     * counts) and 24 hours have passed since its final local scan.
+     *
+     * @param string $status        The letter's shipment status.
+     * @param string $final_scan_at Site-time MySQL datetime.
+     * @param string $now           Site-time MySQL datetime.
+     * @return bool
+     */
+    public static function counts_as_delivered( $status, $final_scan_at, $now ) {
+        if ( ! in_array( (string) $status, self::DELIVERYISH_STATUSES, true ) ) {
+            return false;
+        }
+        $at = self::complete_at( $final_scan_at );
+        return '' !== $at && self::to_time( $now ) >= self::to_time( $at );
+    }
+
+    /**
+     * Whether a letter shipment row counts as delivered now (reads its letter).
+     *
+     * @param object $shipment usps_letter shipment row.
+     * @param string $now      Site-time MySQL datetime; default now.
+     * @return bool
+     */
+    public static function shipment_counts_as_delivered( $shipment, $now = '' ) {
+        if ( ! self::is_letter_shipment( $shipment ) ) {
+            return false;
+        }
+        $letter = self::get_by_shipment( (int) $shipment->id );
+        if ( ! $letter || empty( $letter->final_scan_at ) ) {
+            return false;
+        }
+        return self::counts_as_delivered( $shipment->status, $letter->final_scan_at, $now ? $now : current_time( 'mysql' ) );
+    }
+
+    /**
+     * The letter box's line, e.g. "Final local scan 11-30-26 2:14 PM —
+     * completes 12-01-26 2:14 PM".
+     *
+     * @param string $final_scan_at Site-time MySQL datetime.
+     * @param string $now           Site-time MySQL datetime.
+     * @param bool   $auto_complete Auto-Complete Orders is on.
+     * @return string '' when there is no final local scan.
+     */
+    public static function completion_line( $final_scan_at, $now, $auto_complete ) {
+        $at = self::complete_at( $final_scan_at );
+        if ( '' === $at ) {
+            return '';
+        }
+        $fmt  = static function ( $mysql ) {
+            return gmdate( 'm-d-y g:i A', self::to_time( $mysql ) );
+        };
+        $line = 'Final local scan ' . $fmt( $final_scan_at ) . ' — ';
+        if ( self::to_time( $now ) >= self::to_time( $at ) ) {
+            return $line . 'counted as delivered ' . $fmt( $at );
+        }
+        if ( ! $auto_complete ) {
+            return $line . 'counts as delivered ' . $fmt( $at ) . ' (Auto-Complete Orders is off)';
+        }
+        return $line . 'completes ' . $fmt( $at );
+    }
+
+    /**
+     * A site-time MySQL datetime as a number (read as UTC, so the 24 hours
+     * are plain wall-clock hours of the site's own clock).
+     */
+    private static function to_time( $mysql ) {
+        $mysql = trim( (string) $mysql );
+        if ( '' === $mysql || 0 === strpos( $mysql, '0000-00-00' ) ) {
+            return 0;
+        }
+        $t = strtotime( $mysql . ' UTC' );
+        return false === $t ? 0 : $t;
+    }
+
+    /**
+     * Cron: every letter whose 24 hours after its final local scan have
+     * just passed counts as delivered once (delivered_counted_at), and its
+     * order gets the Auto-Complete check.
+     */
+    public static function count_due_delivered() {
+        global $wpdb;
+        $letters   = self::table();
+        $shipments = FST_Shipment::table();
+        $cutoff    = gmdate( 'Y-m-d H:i:s', self::to_time( current_time( 'mysql' ) ) - self::COMPLETE_AFTER_HOURS * HOUR_IN_SECONDS );
+
+        $rows = $wpdb->get_results( $wpdb->prepare(
+            "SELECT l.* FROM {$letters} l INNER JOIN {$shipments} s ON s.id = l.shipment_id
+             WHERE l.state != 'voided' AND l.delivered_counted_at IS NULL
+             AND l.final_scan_at IS NOT NULL AND l.final_scan_at <= %s
+             AND s.status IN ('out_for_delivery','likely_delivered')
+             ORDER BY l.final_scan_at ASC LIMIT 100",
+            $cutoff
+        ) );
+        foreach ( (array) $rows as $row ) {
+            self::count_delivered( $row );
+        }
+    }
+
+    /**
+     * One letter: if it counts as delivered now, keep the moment
+     * (final scan + 24 hours) and run the Auto-Complete check on its order.
+     *
+     * @param object $letter Letter row.
+     * @return string not_yet | completed | partial | off | status | closed | no_order
+     */
+    public static function count_delivered( $letter ) {
+        $shipment = $letter ? FST_Shipment::get( (int) $letter->shipment_id ) : null;
+        if ( ! $shipment || ! self::counts_as_delivered( $shipment->status, $letter->final_scan_at, current_time( 'mysql' ) ) ) {
+            return 'not_yet';
+        }
+
+        if ( empty( $letter->delivered_counted_at ) ) {
+            self::update( $letter->id, array( 'delivered_counted_at' => self::complete_at( $letter->final_scan_at ) ) );
+            self::log( sprintf( 'Letter %d (order %d) counts as delivered: 24 hours after its final local scan at %s.', (int) $letter->id, (int) $letter->order_id, $letter->final_scan_at ) );
+        }
+
+        $tracker = ( function_exists( 'FST' ) && FST() && isset( FST()->tracker ) && FST()->tracker ) ? FST()->tracker : new FST_Tracker();
+        return $tracker->maybe_complete_for_letter( $shipment );
     }
 
     /**
@@ -1218,6 +1521,11 @@ class FST_Letters {
         if ( ! empty( $scans ) ) {
             $data['first_scan_at'] = $scans[0]['event_time'];
             $data['last_scan_at']  = $scans[ count( $scans ) - 1 ]['event_time'];
+            // The final local scan (the 24 hours to "delivered" start here):
+            // the latest scan once the letter reached its local post
+            // office; none after a forward / return scan.
+            $final                 = FST_Carrier_USPS_Letter::final_scan_time( $scans );
+            $data['final_scan_at'] = '' === $final ? null : $final;
             // A no_scan flag clears itself once scans appear.
             if ( 'no_scan' === $letter->flag ) {
                 $data['flag'] = '';

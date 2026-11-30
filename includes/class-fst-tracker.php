@@ -367,6 +367,48 @@ class FST_Tracker {
     }
 
     /**
+     * Auto-Complete for an order whose USPS letter now counts as delivered
+     * (24 hours after its final local scan; FST_Letters::count_delivered(),
+     * from cron). The package rule, unchanged: "Auto-Complete Orders" on,
+     * the order not refunded / cancelled / failed, and EVERY line in a
+     * delivered shipment (boxes delivered, letters past their 24 hours).
+     * For a letter only a Processing or Shipped order is completed.
+     *
+     * @param object $shipment The letter's shipment row.
+     * @return string completed | partial | off | status | closed | no_order
+     */
+    public function maybe_complete_for_letter( $shipment ) {
+        $order = wc_get_order( $shipment->order_id );
+        if ( ! $order ) {
+            return 'no_order';
+        }
+        if ( $order->has_status( array( 'refunded', 'cancelled', 'failed' ) ) ) {
+            return 'closed';
+        }
+        if ( '1' !== (string) get_option( 'fst_auto_complete_orders', '1' ) ) {
+            return 'off';
+        }
+        if ( ! in_array( $order->get_status(), array( 'processing', 'shipped' ), true ) ) {
+            return 'status';
+        }
+
+        if ( $this->is_order_fully_delivered( $order ) ) {
+            $order->update_status(
+                'completed',
+                'ShipTracker: every item delivered (the letter counts as delivered 24 hours after its final local scan) — order auto-completed.'
+            );
+            $this->log( sprintf( 'Order %d auto-completed: letter %s counts as delivered', $shipment->order_id, $shipment->tracking_number ) );
+            return 'completed';
+        }
+
+        $order->add_order_note(
+            'ShipTracker: the letter counts as delivered now (24 hours after its final local scan). Other items on this order are not delivered yet, so the order was not completed.',
+            false
+        );
+        return 'partial';
+    }
+
+    /**
      * Poll a shipment via EasyPost (pull the current tracker state).
      *
      * @param object $shipment Shipment row (stdClass).
@@ -535,8 +577,14 @@ class FST_Tracker {
     /**
      * Whether every line item on $order is in a shipment with status 'delivered'.
      *
-     * Mirrors FST_Order::is_order_fully_shipped(). A shipment with NULL/empty
+     * Mirrors FST_Order::is_order_fully_shipped(). A box with NULL/empty
      * line_item_ids is treated as covering ALL items on its order.
+     *
+     * A USPS letter (usps_letter) has no "delivered" scan: it counts as
+     * delivered 24 hours after its final local scan
+     * (FST_Letters::shipment_counts_as_delivered()), and then covers only
+     * the lines it lists (its order's sticker lines) — a letter never
+     * stands for the whole order.
      *
      * @param WC_Order $order
      * @return bool
@@ -551,6 +599,16 @@ class FST_Tracker {
         $delivered_ids = array();
 
         foreach ( $shipments as $s ) {
+            if ( FST_Shipment::is_letter( $s ) ) {
+                if ( ! class_exists( 'FST_Letters' ) || ! FST_Letters::shipment_counts_as_delivered( $s ) || empty( $s->line_item_ids ) ) {
+                    continue;
+                }
+                $ids = json_decode( $s->line_item_ids, true );
+                if ( is_array( $ids ) ) {
+                    $delivered_ids = array_merge( $delivered_ids, array_map( 'absint', $ids ) );
+                }
+                continue;
+            }
             if ( 'delivered' !== $s->status ) {
                 continue;
             }
