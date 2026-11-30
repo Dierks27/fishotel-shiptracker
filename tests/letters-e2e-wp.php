@@ -104,6 +104,15 @@ function e2e_scan( $when, $opcode, $phase ) {
 // ---------------------------------------------------------------------------
 // Setup.
 // ---------------------------------------------------------------------------
+// A throwaway site that was used before may hold cached USPS tokens and letters of its own:
+// start from no cached token, and count only this test's letters in the flag list.
+delete_transient( 'fst_usps_addresses_token' );
+delete_transient( 'fst_usps_access_token' );
+function e2e_open_flags( array $order_ids ) {
+    return array_values( array_filter( FST_Letters::get_open_flags(), function ( $l ) use ( $order_ids ) {
+        return in_array( (int) $l->order_id, $order_ids, true );
+    } ) );
+}
 update_option( 'fst_usps_client_id', 'cid' );
 update_option( 'fst_usps_client_secret', 'csecret' );
 update_option( 'fst_letter_settings', array(
@@ -301,7 +310,7 @@ e2e( 'no_scan' === $ns->flag, 'no scans 5+ days after mailing → flagged no_sca
 $new_mail = array_slice( $GLOBALS['e2e_mail'], $mail_before );
 e2e( 1 === count( $new_mail ) && get_option( 'admin_email' ) === $new_mail[0]['to'], 'flag emails the admin only (customer not told)' );
 e2e( 'in_transit' === FST_Shipment::get( $ns->shipment_id )->status, 'customer-facing status stays In Transit' );
-e2e( 1 === count( FST_Letters::get_open_flags() ), 'admin notice lists the flagged letter' );
+e2e( 1 === count( e2e_open_flags( array( (int) $ns_order->get_id() ) ) ), 'admin notice lists the flagged letter' );
 
 FST_Letters::update( $ns->id, array( 'mailed_at' => gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - 15 * DAY_IN_SECONDS ) ) );
 FST_Letters::run_cron();
@@ -310,7 +319,7 @@ e2e( 'stale' === $ns->flag, '14+ days without delivery-type status → flagged s
 
 $resent = FST_Letters::resend( $ns->id );
 e2e( ! is_wp_error( $resent ) && (int) $resent->shipment_id !== (int) $ns->shipment_id, 'one-click resend creates a fresh letter shipment' );
-e2e( 'resent' === FST_Letters::get( $ns->id )->state && 0 === count( FST_Letters::get_open_flags() ), 'old letter marked resent; flag cleared' );
+e2e( 'resent' === FST_Letters::get( $ns->id )->state && 0 === count( e2e_open_flags( array( (int) $ns_order->get_id() ) ) ), 'old letter marked resent; flag cleared' );
 e2e( 2 === count( FST_Shipment::get_by_order( $ns_order->get_id() ) ), 'order now has the original + resend shipments' );
 
 // Scans arriving later clear a no_scan flag automatically.
