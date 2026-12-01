@@ -12,7 +12,8 @@ class FST_Tracker {
     public function __construct() {
         add_action( 'fst_poll_shipments', array( $this, 'poll_all_shipments' ) );
 
-        // One-shot EasyPost backfill — runs after the main poll on the same hook.
+        // The one-time EasyPost run, only when asked for (FST_Backfill_Request)
+        // — after the main poll on the same hook.
         add_action( 'fst_poll_shipments', array( $this, 'maybe_run_easypost_backfill' ), 20 );
 
         // Ensure the polling cron is scheduled — recovers if the activation
@@ -542,23 +543,34 @@ class FST_Tracker {
     }
 
     /**
-     * Run the one-shot EasyPost backfill if it's pending and EasyPost is configured.
+     * Register the USPS packages on their way with EasyPost, once, when
+     * that was asked for and an EasyPost key is saved.
+     *
+     * EasyPost charges for each package, so this runs only on a request
+     * that this code wrote itself (FST_Backfill_Request::make(): the
+     * settings button, or the upgrade of a site from before EasyPost
+     * support). The option that 1.10.0 and earlier set on every
+     * activation is never looked at to decide anything; it is removed
+     * here, at the start of every tracking run, as it is on every page
+     * load (FisHotel_ShipTracker::init()).
      *
      * Hooked to fst_poll_shipments at priority 20 so it runs after the main poll.
      */
     public function maybe_run_easypost_backfill() {
-        if ( 'yes' !== get_option( 'fst_easypost_backfill_pending', 'no' ) ) {
+        FST_Backfill_Request::retire_old_flag( true );
+
+        if ( ! FST_Backfill_Request::is_waiting() ) {
             return;
         }
 
-        // Leave the flag set until EasyPost is configured, so configuring it
-        // later still triggers the backfill on a subsequent cron run.
+        // The request waits until EasyPost is configured; Settings >
+        // Carriers shows it, with a button to cancel it.
         if ( ! FST_EasyPost::has_credentials() ) {
-            $this->log( 'EasyPost backfill pending, but no credentials configured yet.' );
+            $this->log( 'EasyPost backfill requested, but no credentials configured yet.' );
             return;
         }
 
-        $this->log( 'Running one-shot EasyPost backfill' );
+        $this->log( 'Running the requested one-time EasyPost backfill' );
         $result = FST_EasyPost::backfill_active_shipments();
         $this->log( sprintf(
             'EasyPost backfill: %d registered, %d skipped, %d errors',
@@ -567,7 +579,7 @@ class FST_Tracker {
             $result['errors']
         ) );
 
-        delete_option( 'fst_easypost_backfill_pending' );
+        FST_Backfill_Request::cancel();
     }
 
     /**

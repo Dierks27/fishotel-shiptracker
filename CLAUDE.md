@@ -1,6 +1,6 @@
 # FisHotel ShipTracker - Project Overview & Instruction Manual
 
-**Version:** 1.10.0
+**Version:** 1.10.1
 **Author:** FisHotel
 **Type:** WordPress / WooCommerce Plugin (Proprietary)
 **Repository:** Dierks27/fishotel-shiptracker
@@ -23,7 +23,7 @@ Key capabilities:
 - Supplies (boxes, bags, heat packs, ice packs, foam, paper): a purchase log, stock on hand with recounts and a reorder notice, and the materials each box used — so "cost" is label + materials
 - Local pickups and orders that went in another order's box, recorded on the order without inventing a shipment
 - Migration tool for importing from AST/TrackShip plugins
-- Auto-updates from GitHub releases
+- Updates from the WordPress Plugins page, read from the GitHub `main` branch (no releases)
 - **USPS Letter tracking**: stamped First-Class letters with an Intelligent Mail barcode (IMb), tracked through USPS IV-MTR scans
 
 ---
@@ -39,12 +39,12 @@ Key capabilities:
 
 ## Installation
 
-1. Download the latest release ZIP from GitHub Releases.
+1. Download the zip of the `main` branch from GitHub (Code > Download ZIP). There are no GitHub releases.
 2. WordPress Admin > Plugins > Add New > Upload Plugin > select ZIP > Install Now.
 3. Activate the plugin.
 4. Navigate to **ShipTracker > Settings** to configure.
 
-For updates: the plugin checks GitHub for new releases automatically. When an update is available, use the standard WordPress plugin update mechanism.
+For updates: the plugin reads the version on the `main` branch every six hours. When it is higher than the installed one, the Plugins page offers the update like any other plugin's ("update now"). See "Auto-Update Mechanism".
 
 ---
 
@@ -72,12 +72,14 @@ The **Migration** tool is located under Settings > Migration tab.
 ### Carriers
 - **UPS** - Client ID, Client Secret, Test Connection button
 - **USPS** - Client ID, Client Secret, Test Connection button
-- **EasyPost (USPS Aggregator)** - Production/Test API keys, Webhook Secret (with Generate button), Test Mode, USPS Routing (Auto/Always/Never), Test Connection button, and the read-only Webhook URL to paste into the EasyPost dashboard
+- **EasyPost (USPS Aggregator)** - Production/Test API keys, Webhook Secret (with Generate button), Test Mode, USPS Routing (Auto/Always/Never), Test Connection button, the read-only Webhook URL to paste into the EasyPost dashboard, and "USPS packages already on their way" (the one-time registration, see below)
 
 Credentials are OAuth 2.0 client credentials obtained from:
 - UPS: https://developer.ups.com
 - USPS: https://developer.usps.com
 - EasyPost: https://www.easypost.com (API key + webhook secret)
+
+**The one-time EasyPost registration** ("backfill"): `FST_EasyPost::backfill_active_shipments()` sends one `POST /trackers` for every USPS shipment that is not delivered and has no EasyPost tracker, and EasyPost charges for each. It runs from `FST_Tracker::maybe_run_easypost_backfill()` (`fst_poll_shipments`, priority 20) only while a request is waiting and a key is saved. The request is the option `fst_easypost_backfill_request` (an array `source`, `time`, `version`; `FST_Backfill_Request`), written from exactly two places: the button in this section (`fst_easypost_backfill` AJAX action: says how many packages, confirms, can be cancelled until the next tracking run) and the database step / activation of a site whose STORED `fst_db_version` is below 1.1.0 (from before EasyPost support). Never by an update, never by activating a site at 1.1.0 or later, never on a first install. The option 1.10.0 and earlier used, `fst_easypost_backfill_pending` (set on every activation), is never acted on and is deleted on every page load (`FisHotel_ShipTracker::init()`, before the tracker exists), at the start of every tracking run, in `maybe_update()` and in `activate()`.
 
 **EasyPost routing modes:** `auto` uses EasyPost when configured (recommended), `always` prefers EasyPost for every USPS shipment, `never` forces direct USPS polling. When configured, new USPS shipments are registered with EasyPost (which pushes updates to the webhook), USPS direct polls that hit a 403 are auto-promoted to EasyPost, and EasyPost-tracked shipments are skipped in the cron poll loop.
 
@@ -274,7 +276,7 @@ Only machinable letters get scans (a 5 × 7 envelope is one: letter size, aspect
 
 **A letter is not a box.** `FST_Order::get_effective_shipments()` and `FST_Shipment::get_order_boxes()` leave `usps_letter` rows out (use `FST_Order::get_order_letters()` / `FST_Shipment::only_letters()` for them); `GET /order/{id}/shipments` lists them under `letters[]` (and `source_orders[].letters[]`), never `shipments[]`; `set_label_cost()` refuses them (`fst_letter_not_box`); add-tracking refuses `usps_letter` (`fst_invalid_carrier`) and a letter's barcode pasted in with any carrier (`fst_letter_barcode`, `FST_Order::refuse_letter_barcode()`); a non-US address gets no letter (`fst_letter_not_us`); only `usps` is ever promoted to EasyPost; `FST_Shipment::delete()` on a letter row voids its letter. The plugin's own Shipment Tracking box shows boxes only; the orders-list Tracking column still shows a letter's badge.
 
-**Upgrade on live:** DB 1.4.0 → 1.5.0 runs in `FST_Activator::maybe_update()` on the first page load of the new code — no activation (never press Activate on a site with EasyPost keys: activation queues an EasyPost backfill). It adds `wp_fst_letters` (dbDelta, with `final_scan_at`, `delivered_counted_at`, `mailed_emailed_at` and `local_emailed_at`) and seeds `fst_letter_serial` with `INSERT IGNORE` (`FST_Letters::seed_serial_counter()`), calls no carrier, and is safe to run twice. It also sets two autoloaded options: `fst_letters_schema` (`FST_Activator::LETTERS_SCHEMA`; when it differs on a site whose DB is already 1.5.0 — an earlier 1.10.0 build ran there — the table definitions run once more so the two e-mail columns exist) and `fst_letters_since`.
+**Upgrade on live:** DB 1.4.0 → 1.5.0 runs in `FST_Activator::maybe_update()` on the first page load of the new code — no activation is needed, and since 1.10.1 an activation or an update does no harm either (up to 1.10.0 every activation queued the paid EasyPost registration; see "Auto-Update Mechanism"). It adds `wp_fst_letters` (dbDelta, with `final_scan_at`, `delivered_counted_at`, `mailed_emailed_at` and `local_emailed_at`) and seeds `fst_letter_serial` with `INSERT IGNORE` (`FST_Letters::seed_serial_counter()`), calls no carrier, and is safe to run twice. It also sets two autoloaded options: `fst_letters_schema` (`FST_Activator::LETTERS_SCHEMA`; when it differs on a site whose DB is already 1.5.0 — an earlier 1.10.0 build ran there — the table definitions run once more so the two e-mail columns exist) and `fst_letters_since`.
 
 **Privacy:** Tools → Erase Personal Data blanks `wp_fst_letters.recipient` for the e-mail's orders (`FST_Letters::privacy_erase()`); logs name order ids, not e-mail addresses; the IV-MTR password and refresh token are stored encrypted (`enc1:`), and not at all when PHP has no OpenSSL.
 
@@ -408,7 +410,8 @@ fishotel-shiptracker/
 │       ├── migration.php            # Migration scan/import UI
 │       └── shipments-list.php       # Shipments table with status cards
 ├── includes/
-│   ├── class-fst-activator.php      # Database table creation, defaults
+│   ├── class-fst-activator.php      # Database table creation, defaults; activation costs nothing and calls nobody
+│   ├── class-fst-backfill-request.php # The one-time EasyPost registration: who may ask for it, the request, the old flag retired
 │   ├── class-fst-deactivator.php    # Cleanup on deactivation
 │   ├── class-fst-email.php          # Email template rendering and sending
 │   ├── class-fst-migrator.php       # AST/TrackShip data import
@@ -422,7 +425,7 @@ fishotel-shiptracker/
 │   ├── class-fst-ship-mode.php      # Local pickup / went in another order's box: rules + order meta
 │   ├── class-fst-tracker.php        # Polling engine (cron-driven) + EasyPost poll/promote/backfill
 │   ├── class-fst-easypost.php       # EasyPost aggregator (trackers, webhook, signature, backfill)
-│   ├── class-fst-updater.php        # GitHub release auto-updater
+│   ├── class-fst-updater.php        # Updater: version from the main branch, main-branch zip, folder fix, active state kept, no activation hook
 │   ├── letters/
 │   │   ├── class-fst-imb.php            # IMb encoder (USPS-B-3200) + SVG renderer
 │   │   ├── class-fst-letters.php        # Letter model: serials, create/void/resend, statuses, emails, cron, flags
@@ -461,6 +464,7 @@ fishotel-shiptracker/
     ├── supplies-defaults-test.php   # Supplies list, defaults per box (standard, custom, fish count, weather), snapshots, suggestions, validation
     ├── supplies-report-test.php     # Label + materials split adding up, free shipping, local pickups, supplies report
     ├── ship-mode-test.php           # Ship mode rules, the service (order meta only), shared-cost maths for "went in another box"
+    ├── safe-update-test.php         # An update replayed as WordPress runs it per route: folder, active state, no activation hook, nothing lost on failure, no downgrade; activation rules; the old EasyPost flag; the request
     └── hook-callbacks-test.php      # Static scan: every add_action / add_filter / menu callback names a method or function that exists
 ```
 
@@ -533,11 +537,21 @@ The `/easypost-webhook` endpoint has no WordPress capability check (`permission_
 | `likely_delivered` | Letters only | Final carrier-route sort + no scans for N hours. Letters are never marked `delivered`; for Auto-Complete a letter counts as delivered 24 hours after its final local scan, or 10 days (a setting) after it was mailed when it never gets one. |
 
 ### Auto-Update Mechanism
-The plugin checks GitHub for new releases every 6 hours (cached). To release a new version:
-1. Bump version in `fishotel-shiptracker.php` (header + `FST_VERSION` constant)
-2. Commit and push to main
-3. Create a GitHub release with tag `v{version}` (e.g., `v1.5.3`)
-4. WordPress will detect the update and show it on the Plugins page
+No GitHub releases and no tags: the updater (`includes/class-fst-updater.php`) reads the `main` branch, like the shop's other plugins.
+
+1. **Version:** it fetches `https://raw.githubusercontent.com/Dierks27/fishotel-shiptracker/main/fishotel-shiptracker.php` (with `?nocache=<time>` and `Cache-Control: no-cache`) and reads the `Version:` header. The answer is kept for 6 hours (transient `fst_github_update`; a failure for 30 minutes). The plugin's row on the Plugins page has **Check for Updates**, which asks again at once and says what it found.
+2. **Offer:** only a version HIGHER than the installed one is put into WordPress's `update_plugins` transient; a lower one on main (main behind the site) is never offered and a left-over offer is removed.
+3. **Download:** `https://github.com/Dierks27/fishotel-shiptracker/archive/refs/heads/main.zip`. `.gitattributes` keeps `tests/`, `.github/`, `CLAUDE.md` and the two git files out of it (nothing the plugin loads).
+4. **Folder:** GitHub's zip unpacks to `fishotel-shiptracker-main/`. `fix_folder_name()` (`upgrader_source_selection`) renames it, in WordPress's working folder, to the folder the plugin is installed in (live: `fishotel-shiptracker`) before WordPress touches the installed plugin. A rename that fails, a download without `fishotel-shiptracker.php`, or a download older than the installed version stops the update with a message; nothing has changed then.
+5. **Active state:** `remember_active()` (`upgrader_pre_install`, priority 1) notes whether the plugin is active. WordPress's `Plugin_Upgrader::bulk_upgrade()` (Plugins page "update now", details window, Dashboard > Updates, WP-CLI) and the background updater never deactivate it. `Plugin_Upgrader::upgrade()` in a browser (`update.php?action=upgrade-plugin`) deactivates it silently first; `restore_active()` then makes it active again with `activate_plugin( …, true )` — silent, **no activation hook** — after a successful install and also after a failed one. A plugin that was inactive stays inactive.
+6. **Nothing else runs in an update.** The activation hook (`FST_Activator::activate()`) is only for the owner pressing Activate, and it calls no carrier and no EasyPost. The database step of a new version is `FST_Activator::maybe_update()` on the next page load.
+
+To publish a new version:
+1. Bump the version in `fishotel-shiptracker.php` (header + `FST_VERSION` constant) and add a CHANGELOG entry
+2. Merge / push to `main`
+3. WordPress sites see it within six hours, or at once with **Check for Updates**
+
+**Updating FROM 1.10.0 or earlier** (their updater ends with a non-silent `activate_plugin()`): through "update now", Dashboard > Updates, WP-CLI or the background updater nothing but the files changes. Through `update.php?action=upgrade-plugin` the OLD code's activation hook runs once more and writes `fst_easypost_backfill_pending`; 1.10.1 never acts on it and deletes it on its first page load. What new code cannot prevent: a tracking run of the OLD code that was already in progress at that second (it started before the files were replaced) could still read the flag — so the first update to 1.10.1 is best done with "update now" on the Plugins page, which never sets it.
 
 ---
 

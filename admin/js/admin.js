@@ -119,6 +119,7 @@
 
 			// Test EasyPost connection button
 			$(document).on('click', '#fst_test_easypost', $.proxy(this.testEasyPost, this));
+			$(document).on('click', '.fst-backfill-button', $.proxy(this.easyPostBackfill, this));
 
 			// Generate a webhook secret client-side
 			$(document).on('click', '#fst_generate_webhook_secret', $.proxy(this.generateWebhookSecret, this));
@@ -644,6 +645,53 @@
 				},
 				complete: function () {
 					button.prop('disabled', false).text(originalText);
+				},
+			});
+		},
+
+		/**
+		 * Settings > Carriers > EasyPost: ask for (after a confirm that
+		 * names the number of packages) or cancel the one-time
+		 * registration of the USPS packages already on their way. The
+		 * server answers with the cell's new content.
+		 */
+		easyPostBackfill: function (e) {
+			e.preventDefault();
+
+			var button = $(e.currentTarget);
+			var box = $('#fst-backfill-box');
+			var question = button.data('confirm');
+
+			if (question && !window.confirm(question)) {
+				return;
+			}
+
+			button.prop('disabled', true);
+
+			$.ajax({
+				url: fst_admin.ajax_url,
+				type: 'POST',
+				data: {
+					action: 'fst_easypost_backfill',
+					nonce: fst_admin.nonce,
+					do: button.data('do'),
+				},
+				success: function (response) {
+					var data = response && response.data ? response.data : {};
+					if (data.html) {
+						box.html(data.html);
+					}
+					box.find('.fst-backfill-result').last()
+						.text(data.message || '')
+						.css('color', response && response.success ? '#46b450' : '#dc3232');
+					if (!data.html) {
+						button.prop('disabled', false);
+						button.siblings('.fst-backfill-result').text(data.message || '').css('color', '#dc3232');
+					}
+				},
+				error: function () {
+					button.prop('disabled', false);
+					button.siblings('.fst-backfill-result').text('Could not reach the site. Nothing was changed.').css('color', '#dc3232');
 				},
 			});
 		},

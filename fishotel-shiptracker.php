@@ -3,7 +3,7 @@
  * Plugin Name: FisHotel ShipTracker
  * Plugin URI: https://fishotel.com
  * Description: Self-hosted shipment tracking for WooCommerce. Tracks UPS & USPS packages, sends automated email notifications, and provides a branded tracking page for customers.
- * Version: 1.10.0
+ * Version: 1.10.1
  * Author: FisHotel
  * Author URI: https://fishotel.com
  * Text Domain: fishotel-shiptracker
@@ -19,7 +19,7 @@
 defined( 'ABSPATH' ) || exit;
 
 // Plugin constants
-define( 'FST_VERSION', '1.10.0' );
+define( 'FST_VERSION', '1.10.1' );
 define( 'FST_DB_VERSION', '1.5.0' );
 define( 'FST_PLUGIN_FILE', __FILE__ );
 define( 'FST_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
@@ -77,6 +77,7 @@ final class FisHotel_ShipTracker {
 
         // Load activator/deactivator EARLY — they must be available before
         // plugins_loaded fires (which has already happened during activation).
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-backfill-request.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-activator.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-deactivator.php';
 
@@ -89,6 +90,13 @@ final class FisHotel_ShipTracker {
      * Initialize the plugin — only if WooCommerce is active.
      */
     public function init() {
+        // First thing on every page load, before the tracker and its cron
+        // callbacks exist (init_hooks() below): the option with which
+        // 1.10.0 and earlier started the paid EasyPost run is removed. The
+        // update to this version is run by the old code, whose activation
+        // hook may just have written it (see FST_Backfill_Request).
+        FST_Backfill_Request::retire_old_flag();
+
         if ( ! class_exists( 'WooCommerce' ) ) {
             add_action( 'admin_notices', array( $this, 'wc_missing_notice' ) );
             return;
@@ -106,6 +114,7 @@ final class FisHotel_ShipTracker {
      */
     private function includes() {
         // Core.
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-backfill-request.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-activator.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-deactivator.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-shipment.php';
@@ -197,6 +206,9 @@ final class FisHotel_ShipTracker {
 
         // Test EasyPost connection AJAX handler.
         add_action( 'wp_ajax_fst_test_easypost', array( $this, 'ajax_test_easypost' ) );
+
+        // Settings > Carriers: ask for / cancel the one-time EasyPost registration.
+        add_action( 'wp_ajax_fst_easypost_backfill', array( $this, 'ajax_easypost_backfill' ) );
 
         // GitHub auto-updater.
         new FST_Updater( array(
@@ -631,6 +643,51 @@ final class FisHotel_ShipTracker {
 
         $mode = FST_EasyPost::is_test_mode() ? 'test' : 'production';
         wp_send_json_success( array( 'message' => 'EasyPost connection successful! (' . $mode . ' mode)' ) );
+    }
+
+    /**
+     * AJAX: the button under Settings > Carriers > EasyPost that asks for
+     * (or cancels) the one-time registration of the USPS packages on their
+     * way. It only stores or removes the request; the next tracking run
+     * does the registering (FST_Tracker::maybe_run_easypost_backfill()).
+     */
+    public function ajax_easypost_backfill() {
+        check_ajax_referer( 'fst_nonce', 'nonce' );
+
+        if ( ! current_user_can( 'manage_woocommerce' ) ) {
+            wp_send_json_error( array( 'message' => 'Unauthorized' ), 403 );
+        }
+
+        $do = isset( $_POST['do'] ) ? sanitize_key( wp_unslash( $_POST['do'] ) ) : '';
+
+        if ( 'cancel' === $do ) {
+            FST_Backfill_Request::cancel();
+            wp_send_json_success( array(
+                'message' => __( 'Cancelled. Nothing will be registered.', 'fishotel-shiptracker' ),
+                'html'    => FST_Settings::backfill_box_html(),
+            ) );
+        }
+
+        if ( 'request' !== $do ) {
+            wp_send_json_error( array( 'message' => __( 'Nothing was changed.', 'fishotel-shiptracker' ) ) );
+        }
+
+        if ( ! FST_EasyPost::has_credentials() ) {
+            wp_send_json_error( array( 'message' => __( 'Save an EasyPost API key first.', 'fishotel-shiptracker' ) ) );
+        }
+
+        if ( 0 === FST_Backfill_Request::count_shipments() ) {
+            wp_send_json_error( array(
+                'message' => __( 'There is no USPS package to register.', 'fishotel-shiptracker' ),
+                'html'    => FST_Settings::backfill_box_html(),
+            ) );
+        }
+
+        FST_Backfill_Request::make( 'settings' );
+        wp_send_json_success( array(
+            'message' => __( 'Asked for. It happens at the next tracking check.', 'fishotel-shiptracker' ),
+            'html'    => FST_Settings::backfill_box_html(),
+        ) );
     }
 
     /**

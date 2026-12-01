@@ -22,12 +22,28 @@ class FST_Activator {
 
     /**
      * Run on plugin activation.
+     *
+     * Activation costs nothing and calls nobody: it makes the tables,
+     * the defaults and the schedule. It runs when the owner presses
+     * Activate, after Deactivate, after a restore from a backup; an update
+     * never runs it (FST_Updater).
+     *
+     * The one-time EasyPost run (FST_Backfill_Request) is asked for only on
+     * a site whose stored database version is from before EasyPost support
+     * (below 1.1.0). A first install and a site at 1.1.0 or later never
+     * get it. Up to 1.10.0 every activation asked for it, and EasyPost
+     * charges for each package it registers.
      */
     public static function activate() {
         if ( ! class_exists( 'WooCommerce' ) ) {
             deactivate_plugins( FST_PLUGIN_BASENAME );
             wp_die( 'FisHotel ShipTracker requires WooCommerce. Please install and activate WooCommerce first.' );
         }
+
+        self::load_backfill_request();
+
+        // false = never installed here (or the options are gone).
+        $stored_version = get_option( 'fst_db_version', false );
 
         self::create_tables();
         self::seed_letter_serial();
@@ -36,8 +52,12 @@ class FST_Activator {
         self::set_default_options();
         self::schedule_events();
 
-        // Schedule a one-shot EasyPost backfill of in-flight USPS shipments.
-        update_option( 'fst_easypost_backfill_pending', 'yes' );
+        // What 1.10.0 and earlier left behind is never acted on.
+        FST_Backfill_Request::retire_old_flag( true );
+
+        if ( FST_Backfill_Request::is_pre_easypost_version( $stored_version ) ) {
+            FST_Backfill_Request::make( 'old-site-upgrade' );
+        }
 
         update_option( 'fst_db_version', FST_DB_VERSION );
         update_option( 'fst_activated', true );
@@ -50,16 +70,25 @@ class FST_Activator {
      * Check if DB needs updating (runs on every page load via init).
      */
     public static function maybe_update() {
-        $current_version = get_option( 'fst_db_version', '0' );
+        $stored_version  = get_option( 'fst_db_version', false );
+        $current_version = is_string( $stored_version ) && '' !== $stored_version ? $stored_version : '0';
 
         if ( version_compare( $current_version, FST_DB_VERSION, '<' ) ) {
+            self::load_backfill_request();
             self::create_tables();
 
-            // Migrating from before EasyPost support — schedule the one-shot
-            // backfill so in-flight USPS shipments get registered with EasyPost
-            // on the next cron run.
-            if ( version_compare( $current_version, '1.1.0', '<' ) ) {
-                update_option( 'fst_easypost_backfill_pending', 'yes' );
+            // The flag of 1.10.0 and earlier is never acted on. This is also
+            // the first page load after an update from one of them, where the
+            // OLD activation code may just have written it (and its own,
+            // lower, database version, which is why this branch runs).
+            FST_Backfill_Request::retire_old_flag( true );
+
+            // A site from before EasyPost support (a stored version below
+            // 1.1.0): ask for the one-time run that registers the USPS
+            // packages on their way with EasyPost. No stored version is a
+            // first install: nothing to register, nothing asked.
+            if ( FST_Backfill_Request::is_pre_easypost_version( $stored_version ) ) {
+                FST_Backfill_Request::make( 'old-site-upgrade' );
             }
 
             // DB 1.5.0 — USPS letters. create_tables() above added
@@ -72,8 +101,8 @@ class FST_Activator {
             // an update) never runs activate(), so everything DB 1.5.0 needs
             // is made here, on the first page load of the new code. It only
             // adds (dbDelta, INSERT IGNORE) and is safe to run twice. It
-            // calls no carrier and no EasyPost: the one-shot EasyPost
-            // backfill above is only for sites coming from before DB 1.1.0.
+            // calls no carrier and no EasyPost: the one-time EasyPost
+            // run above is only for sites coming from before DB 1.1.0.
             if ( version_compare( $current_version, '1.5.0', '<' ) ) {
                 self::seed_letter_serial();
             }
@@ -102,6 +131,16 @@ class FST_Activator {
         $polling = get_option( 'fst_polling_interval', 3600 );
         if ( $polling < 300 ) {
             update_option( 'fst_polling_interval', 3600 );
+        }
+    }
+
+    /**
+     * FST_Backfill_Request, for the two entry points that can run before
+     * the plugin has loaded its files (activation) or in a test.
+     */
+    private static function load_backfill_request() {
+        if ( ! class_exists( 'FST_Backfill_Request' ) ) {
+            require_once FST_PLUGIN_DIR . 'includes/class-fst-backfill-request.php';
         }
     }
 

@@ -10,10 +10,20 @@ Self-hosted shipment tracking for WooCommerce. Tracks UPS & USPS packages, sends
 
 ## Installation
 
-1. Download the latest release from the [Releases page](https://github.com/Dierks27/fishotel-shiptracker/releases).
+1. Download the zip of the `main` branch from GitHub (**Code > Download ZIP**). There are no releases.
 2. In your WordPress admin, go to **Plugins > Add New > Upload Plugin**.
 3. Upload the ZIP file and click **Install Now**.
 4. Activate the plugin.
+
+### Updating
+
+Updates come from the WordPress **Plugins** page, like any other plugin's. Every six hours the plugin reads the version on the GitHub `main` branch; when it is higher than the installed one, the plugin's row shows "There is a new version … **update now**". **Check for Updates** in the row asks at once and says what it found.
+
+- An update only replaces the plugin's files, in the folder it is installed in, and leaves it active if it was active. It does not run the activation step, calls no carrier and no EasyPost, and changes no shipment (1.10.1 and later).
+- A version on `main` that is lower than the installed one is never offered or installed.
+- If an update cannot be completed (the download is damaged, a folder cannot be renamed), the installed version stays in place and stays active.
+- Uploading a zip with **Replace current with uploaded** works as before.
+- Pressing **Activate** (or Deactivate, then Activate) on a site that already has ShipTracker data does not register anything with EasyPost. The one-time registration of USPS packages that were added before EasyPost was set up is a button of its own: **ShipTracker > Settings > Carriers > EasyPost > USPS packages already on their way**. It says how many packages it would register (EasyPost charges for each) and asks first.
 
 Alternatively, clone this repository into your `wp-content/plugins/` directory:
 
@@ -152,7 +162,7 @@ The **Email Templates** tab lets you customize HTML email notifications sent at 
 - **Supplies** - Boxes, bags, heat packs, ice packs, foam and paper: a purchase log, the price of one from the latest purchase, stock on hand with recounts and a reorder notice, and the materials each box used
 - **Local Pickups** - Mark an order as picked up, or as gone in another order's box, without inventing a shipment
 - **Migration Tool** - Import shipments from Advanced Shipment Tracking (AST) or TrackShip
-- **Auto-Updates** - Receive plugin updates directly from GitHub releases
+- **Updates from the Plugins page** - The plugin reads its version from the GitHub `main` branch; an update only replaces the files (see Updating)
 - **HPOS Compatible** - Supports WooCommerce High-Performance Order Storage
 
 ## REST API
@@ -462,7 +472,8 @@ fishotel-shiptracker/
 │   ├── class-fst-supplies.php     # Supplies: list, purchases, stock, the materials of a box
 │   ├── class-fst-ship-mode.php    # Local pickup / went in another order's box (order meta)
 │   ├── class-fst-tracker.php      # Polling engine
-│   ├── class-fst-updater.php      # GitHub auto-updater
+│   ├── class-fst-backfill-request.php # The one-time EasyPost registration: asked for only by its button
+│   ├── class-fst-updater.php      # Updater (GitHub main branch, no releases)
 │   └── carriers/
 │       ├── class-fst-carrier.php      # Abstract carrier base
 │       ├── class-fst-carrier-ups.php  # UPS API integration
@@ -480,6 +491,7 @@ fishotel-shiptracker/
     ├── supplies-defaults-test.php  # What a box starts with, snapshots, suggestions, validation
     ├── supplies-report-test.php    # Label + materials split, free shipping, local pickups, supplies report
     ├── ship-mode-test.php          # Local pickup / another order's box: rules and shared-cost maths
+    ├── safe-update-test.php        # Updating and activating never start the paid EasyPost registration
     └── hook-callbacks-test.php     # Every hook callback names a method or function that exists
 ```
 
@@ -502,6 +514,7 @@ for t in tests/*-test.php; do php "$t" || break; done
 | `supplies-defaults-test.php` | The supplies list, the defaults of a box (standard, custom, fish count, each weather action, no weather data), snapshots unaffected by later prices or settings, the suggested foam and paper cost, input validation |
 | `supplies-report-test.php` | The label + materials split adding up to the totals (overall, by size, by source), boxes without a label cost, the free shipping and local pickup lines, the supplies report and the foam / paper ballparks |
 | `ship-mode-test.php` | The rules of a local pickup and of an order that went in another order's box, the service (order meta only), and that box's shared-cost maths |
+| `safe-update-test.php` | An update replayed the way WordPress runs it for each of its routes, on real folders: the plugin ends in the folder it was installed in, active exactly when it was active before, and the activation hook has not run; a folder that cannot be renamed, a download that is not this plugin or is older than the installed version changes nothing. The update check (no downgrade, six-hour cache, Check for Updates). Activation asks for the one-time EasyPost registration only on a site from before EasyPost support. The flag older versions wrote is never acted on and is removed. The settings button's request and its cancel |
 | `hook-callbacks-test.php` | A static scan (no plugin code is run): every `add_action` / `add_filter` / `register_*_hook` callback and every `array( $this, 'x' )` literal names a method or function the plugin defines, so a typo fails here instead of on the live site the moment the hook fires. A self-check proves the scanner still reports each kind of broken callback |
 
 GitHub Actions (`.github/workflows/lint.yml`) runs `php -l` on every PHP file under PHP 7.4 and 8.3 and all of the tests under 8.3, on every push to `main` and every pull request.

@@ -539,8 +539,91 @@ class FST_Settings {
                     <button type="button" class="button" id="fst_test_easypost"><?php esc_html_e( 'Test EasyPost Connection', 'fishotel-shiptracker' ); ?></button>
                 </td>
             </tr>
+            <tr>
+                <th scope="row"><?php esc_html_e( 'USPS packages already on their way', 'fishotel-shiptracker' ); ?></th>
+                <td id="fst-backfill-box">
+                    <?php echo self::backfill_box_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in backfill_box_html(). ?>
+                </td>
+            </tr>
         </table>
         <?php
+    }
+
+    /**
+     * The "USPS packages already on their way" cell of the EasyPost
+     * settings: what the one-time registration would do, the button that
+     * asks for it (with the number of packages and a confirm), and, while
+     * a request is waiting for the next tracking run, a way to cancel it.
+     *
+     * EasyPost charges for each package it tracks. Nothing starts this
+     * registration except this button (FST_Backfill_Request) — and, on a
+     * site upgraded from before EasyPost support, the upgrade, whose
+     * request shows here and can be cancelled here.
+     *
+     * @return string Escaped HTML. Also what the AJAX action
+     *                fst_easypost_backfill sends back.
+     */
+    public static function backfill_box_html() {
+        $count    = FST_Backfill_Request::count_shipments();
+        $request  = FST_Backfill_Request::get();
+        $has_key  = FST_EasyPost::has_credentials();
+        $packages = sprintf(
+            /* translators: %d: number of packages */
+            _n( '%d USPS package', '%d USPS packages', $count, 'fishotel-shiptracker' ),
+            $count
+        );
+
+        $html  = '<p style="margin-top:0;">' . esc_html__( 'A USPS package you add from now on is registered with EasyPost when you add it. Packages added before EasyPost was set up are not. Registering those is never done by itself, not by an update and not by activating the plugin, because EasyPost charges for each package it tracks.', 'fishotel-shiptracker' ) . '</p>';
+
+        if ( null !== $request ) {
+            $html .= '<p><strong>' . esc_html__( 'Waiting:', 'fishotel-shiptracker' ) . '</strong> ';
+            if ( $count > 0 ) {
+                $html .= esc_html( sprintf(
+                    /* translators: %s: "3 USPS packages" */
+                    __( 'at the next tracking check (they run about every 30 minutes), %s will be registered with EasyPost.', 'fishotel-shiptracker' ),
+                    $packages
+                ) );
+            } else {
+                $html .= esc_html__( 'a registration was asked for, but right now there is no USPS package to register.', 'fishotel-shiptracker' );
+            }
+            if ( 'old-site-upgrade' === $request['source'] ) {
+                $html .= ' ' . esc_html__( 'This was asked for by the upgrade from a version from before EasyPost support.', 'fishotel-shiptracker' );
+            }
+            if ( ! $has_key ) {
+                $html .= ' ' . esc_html__( 'It starts only once an EasyPost API key is saved.', 'fishotel-shiptracker' );
+            }
+            $html .= '</p><p><button type="button" class="button fst-backfill-button" data-do="cancel">' . esc_html__( 'Cancel it', 'fishotel-shiptracker' ) . '</button><span class="fst-backfill-result" style="margin-left:10px;font-weight:500;"></span></p>';
+            return $html;
+        }
+
+        if ( 0 === $count ) {
+            return $html . '<p>' . esc_html__( 'Nothing to register: every USPS package that is on its way is already tracked by EasyPost.', 'fishotel-shiptracker' ) . '</p>';
+        }
+
+        if ( ! $has_key ) {
+            return $html . '<p>' . esc_html( sprintf(
+                /* translators: %s: "3 USPS packages" */
+                _n( '%s on its way is not registered with EasyPost. Save an EasyPost API key first.', '%s on their way are not registered with EasyPost. Save an EasyPost API key first.', $count, 'fishotel-shiptracker' ),
+                $packages
+            ) ) . '</p>';
+        }
+
+        $confirm = sprintf(
+            /* translators: %s: "3 USPS packages" */
+            __( 'Register %s with EasyPost? EasyPost charges for each package it tracks. It happens at the next tracking check; until then you can cancel it here.', 'fishotel-shiptracker' ),
+            $packages
+        );
+        $label = sprintf(
+            /* translators: %s: "3 USPS packages" */
+            __( 'Register %s with EasyPost…', 'fishotel-shiptracker' ),
+            $packages
+        );
+
+        return $html . '<p>' . esc_html( sprintf(
+            /* translators: %s: "3 USPS packages" */
+            _n( '%s on its way is not registered with EasyPost.', '%s on their way are not registered with EasyPost.', $count, 'fishotel-shiptracker' ),
+            $packages
+        ) ) . '</p><p><button type="button" class="button fst-backfill-button" data-do="request" data-confirm="' . esc_attr( $confirm ) . '">' . esc_html( $label ) . '</button><span class="fst-backfill-result" style="margin-left:10px;font-weight:500;"></span></p>';
     }
 
     /**
