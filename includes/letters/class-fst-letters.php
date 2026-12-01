@@ -1601,12 +1601,20 @@ class FST_Letters {
         $html  = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin: 16px 0; border: 1px solid #eee; border-radius: 6px; overflow: hidden;">';
         $html .= '<tr><td style="background: #f9f9f9; padding: 10px 16px; font-size: 13px; font-weight: 600; color: #444; border-bottom: 1px solid #eee;">In the envelope</td></tr>';
         $last  = count( $items ) - 1;
+        // When some products have a picture, the names of the others line
+        // up with them (an empty cell, never an image).
+        $any_image = false;
+        foreach ( $items as $item ) {
+            $any_image = $any_image || ! empty( $item['image'] );
+        }
         foreach ( array_values( $items ) as $i => $item ) {
             $name  = esc_html( $item['name'] );
             $html .= '<tr><td style="padding: 10px 16px;' . ( $i < $last ? ' border-bottom: 1px solid #f0f0f0;' : '' ) . '">';
             $html .= '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>';
             if ( ! empty( $item['image'] ) ) {
                 $html .= '<td width="60" valign="middle" style="width: 60px; padding-right: 12px;"><img src="' . esc_url( $item['image'] ) . '" width="48" height="48" alt="' . esc_attr( $item['name'] ) . '" style="display: block; width: 48px; height: 48px; border: 0; border-radius: 4px; font-size: 10px; line-height: 12px; color: #666;"></td>';
+            } elseif ( $any_image ) {
+                $html .= '<td width="60" style="width: 60px; padding-right: 12px; font-size: 0; line-height: 0;">&nbsp;</td>';
             }
             $html .= '<td valign="middle" style="font-size: 14px; line-height: 1.4; color: #333;">' . $name . ' <span style="color: #777; white-space: nowrap;">&times; ' . (int) $item['qty'] . '</span></td>';
             $html .= '</tr></table></td></tr>';

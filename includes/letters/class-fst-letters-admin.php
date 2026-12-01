@@ -106,7 +106,13 @@ class FST_Letters_Admin {
                 <div class="fst-letter-item" style="border:1px solid #e0e0e0;border-radius:4px;padding:8px;margin-bottom:8px;">
                     <div>
                         <span class="fst-status-badge" style="background-color:<?php echo esc_attr( FST_Carrier::get_status_color( $shipment->status ) ); ?>">
-                            <?php echo esc_html( FST_Carrier::get_status_label( $shipment->status, $shipment->carrier ) ); ?>
+                            <?php
+                            // A letter that never got a scan at the customer's post office and
+                            // was counted as delivered after the days: say so, not "In Transit".
+                            echo esc_html( ( 'in_transit' === $shipment->status && 'active' === $letter->state && ! empty( $letter->delivered_counted_at ) )
+                                ? __( 'Counted as delivered', 'fishotel-shiptracker' )
+                                : FST_Carrier::get_status_label( $shipment->status, $shipment->carrier ) );
+                            ?>
                         </span>
                         <span style="font-size:11px;color:#666;margin-left:4px;"><?php echo esc_html( ucfirst( $letter->contents ) ); ?></span>
                         <?php if ( 'resent' === $letter->state ) : ?>

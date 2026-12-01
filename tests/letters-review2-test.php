@@ -366,6 +366,17 @@ $l = fst_r2_print( $o );
 FST_Letters::mark_mailed( $l->id, '2026-12-20 08:00:00' );
 fst_assert_same( 'Mailed', FST_Shipment::get( $l->shipment_id )->status_detail, 'USPS scans off: the letter reads "Mailed"' );
 
+// A letter counted after the days with no scan: the box says so instead of "In Transit".
+fst_assert_same( 1, preg_match( "/delivered_counted_at \) \)\s*\? __\( 'Counted as delivered'/", $src_admin ), 'a letter counted as delivered with no scans: the box badge says "Counted as delivered"' );
+
+// In the e-mail list a product with no picture lines up with the ones that have one (an empty cell, never an image).
+$with    = array( 'name' => 'FisHotel Logo Sticker', 'qty' => 2, 'image' => 'https://shop.example/logo.png' );
+$without = array( 'name' => 'Plain Text Sticker', 'qty' => 1, 'image' => '' );
+$list    = FST_Letters::render_items_html( array( $with, $without ) );
+fst_assert_same( 1, substr_count( $list, '<img ' ), 'the list shows a picture only for the product that has one' );
+fst_assert_same( 2, substr_count( $list, 'width="60"' ), '... and the other row keeps the same indent (an empty cell)' );
+fst_assert_same( 0, substr_count( FST_Letters::render_items_html( array( $without ) ), 'width="60"' ), '... no empty cell when no product has a picture' );
+
 fst_assert_same( 0, preg_match( '/hand-sorted|invisible to IV-MTR|delivery-type scan/', $src_letters ), 'the flag notes use plain words (no "hand-sorted (invisible to IV-MTR)", no "delivery-type scan")' );
 fst_assert_same( 0, preg_match( '/refused the IV-MTR login/', $src_admin ), 'the red notice says "scan login", not "IV-MTR login"' );
 fst_assert_same( 1, preg_match( '/rows="12"/', $src_admin ), 'the e-mail text boxes are tall enough to show the whole default wording' );
