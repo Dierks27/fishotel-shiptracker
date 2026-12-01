@@ -176,6 +176,10 @@ class FST_Letters {
             'email_likely_delivered' => 'no',
             'email_admin_flags'      => 'yes',
             'reply_to'               => '',
+            // An order with a package AND a sticker letter: hold back
+            // WooCommerce's "Completed order" e-mail when ShipTracker
+            // completes it. Off unless the owner ticks it.
+            'quiet_completed_with_package' => 'no',
             'opcode_map'             => '',
         );
 
@@ -741,6 +745,40 @@ class FST_Letters {
     }
 
     /**
+     * Remove a letter that is not mailed yet (its label was made by
+     * mistake, or the sticker went another way): the barcode is voided,
+     * the letter no longer covers or holds anything on the order, and an
+     * order whose other shipments were delivered meanwhile completes.
+     * The order status is otherwise left alone.
+     *
+     * @param int $letter_id
+     * @return true|WP_Error
+     */
+    public static function remove_unmailed( $letter_id ) {
+        $letter = self::get( $letter_id );
+        if ( ! $letter || 'voided' === $letter->state ) {
+            return new WP_Error( 'fst_letter_missing', 'Letter not found or already removed.' );
+        }
+        if ( $letter->mailed_at ) {
+            return new WP_Error( 'fst_letter_mailed', 'This letter is already mailed, so it cannot be removed. If it got lost, use Resend.' );
+        }
+
+        $order = wc_get_order( $letter->order_id );
+        // Removing the shipment row voids the letter (FST_Shipment::delete()).
+        if ( ! FST_Shipment::delete( (int) $letter->shipment_id ) ) {
+            return new WP_Error( 'fst_letter_remove', 'Could not remove the letter.' );
+        }
+        self::log( sprintf( 'Letter %d (order %d, IMb %s) removed before mailing by user %d', (int) $letter->id, (int) $letter->order_id, $letter->imb, get_current_user_id() ), 'notice' );
+
+        if ( $order ) {
+            $order->add_order_note( sprintf( 'ShipTracker: the letter label (barcode %s) was removed before it was mailed. Throw the printed label away.', $letter->imb ), false );
+            $tracker = ( function_exists( 'FST' ) && FST() && isset( FST()->tracker ) && FST()->tracker ) ? FST()->tracker : new FST_Tracker();
+            $tracker->maybe_complete_after_letter_removed( $order );
+        }
+        return true;
+    }
+
+    /**
      * Resend: a fresh letter shipment on the same order (new serial).
      * The old letter keeps being tracked but is no longer flagged.
      *
@@ -814,7 +852,9 @@ class FST_Letters {
 
         if ( 'label_created' === $old ) {
             $update['status']        = 'in_transit';
-            $update['status_detail'] = 'Mailed — waiting for the first USPS scan';
+            // "Waiting for the first scan" only when scans are on: with them
+            // off (the customer reads this line too) it is simply mailed.
+            $update['status_detail'] = ( class_exists( 'FST_IVMTR' ) && FST_IVMTR::is_ready() ) ? 'Mailed — waiting for the first USPS scan' : 'Mailed';
         }
         FST_Shipment::update( $shipment->id, $update );
 
@@ -976,6 +1016,9 @@ class FST_Letters {
      */
     private static function contents_phrase( $letter ) {
         $contents = $letter && isset( $letter->contents ) ? strtolower( trim( (string) $letter->contents ) ) : '';
+        if ( 'stickers' === $contents ) {
+            $contents = 'sticker'; // "the sticker letter", for one sticker or several.
+        }
         return ( '' === $contents || 'letter' === $contents ) ? 'letter' : $contents . ' letter';
     }
 
@@ -1006,11 +1049,24 @@ class FST_Letters {
      * What's in the envelope, for email copy.
      */
     public static function default_contents( $order ) {
-        $stickers = $order ? (int) $order->get_meta( self::STICKER_META ) : 0;
+        if ( ! $order ) {
+            return 'letter';
+        }
+        $stickers = (int) $order->get_meta( self::STICKER_META );
+        if ( $stickers < 1 ) {
+            // Not flagged by the Sticker giveaway (a sticker-only order
+            // bought in the shop): count the sticker lines themselves.
+            $ids = self::sticker_line_item_ids( $order );
+            foreach ( (array) $order->get_items() as $item_id => $item ) {
+                if ( is_object( $item ) && in_array( (int) $item_id, $ids, true ) ) {
+                    $stickers += max( 1, (int) $item->get_quantity() );
+                }
+            }
+        }
         if ( $stickers > 1 ) {
             return 'stickers';
         }
-        return $order && $order->get_meta( self::STICKER_META ) ? 'sticker' : 'letter';
+        return 1 === $stickers ? 'sticker' : 'letter';
     }
 
     /* ------------------------------------------------------------------
@@ -1078,6 +1134,13 @@ class FST_Letters {
                     $order->save();
                 }
             }
+        }
+
+        // USPS is forwarding the letter or sending it back: the order will
+        // not complete by itself, so the owner is told at once (the
+        // customer is not).
+        if ( $letter && 'exception' === $new_status && 'active' === $letter->state && 'exception' !== $letter->flag ) {
+            self::raise_flag( $letter, 'exception', 'USPS is forwarding this letter to a new address or returning it to you. The order will not complete by itself: ask the customer, then use Resend on the order.' );
         }
 
         do_action( 'fst_letter_status_changed', $shipment, $old_status, $new_status, $order, $letter );
@@ -1161,11 +1224,12 @@ class FST_Letters {
      */
     public static function default_templates() {
         return array(
-            // (a) At Mark mailed. True with USPS scans on or off: at most
-            // one more e-mail follows.
+            // (a) At Mark mailed. True with USPS scans on or off, and on an
+            // order that also has a package (which sends its own e-mails):
+            // at most one more e-mail follows ABOUT THIS ENVELOPE.
             'in_transit' => array(
                 'subject' => "We've mailed your {letter_items_short}",
-                'body'    => "Hi {customer_name},\n\nWe've mailed your {letter_item_names} from order #{order_number}.\n\n{letter_items}\n\nThe envelope is traveling by regular First-Class letter mail, which usually takes 2–5 business days.\n\nLetters aren't tracked step by step the way packages are, so you'll get one more update from us at most. If the envelope hasn't arrived after two weeks, please let us know by replying to this email.",
+                'body'    => "Hi {customer_name},\n\nWe've mailed your {letter_item_names} from order #{order_number}.\n\n{letter_items}\n\nThe envelope is traveling by regular First-Class letter mail, which usually takes 2–5 business days.\n\nLetters aren't tracked step by step the way packages are, so you'll get at most one more update about this envelope. If the envelope hasn't arrived after two weeks, please let us know by replying to this email.",
             ),
             // (b) At the first final local scan. The last e-mail: it must
             // not say the order is "complete" (that happens quietly later).
@@ -1176,7 +1240,7 @@ class FST_Letters {
             // Optional third e-mail, off by default.
             'likely_delivered' => array(
                 'subject' => 'Your {letter_items_short} should be in your mailbox',
-                'body'    => "Hi {customer_name},\n\nYour {letter_item_names} from order #{order_number} reached your local post office a day ago and hasn't been scanned since, so the envelope should be in your mailbox now. (Letters don't get a delivery scan, so we can't confirm it for certain.)\n\n{letter_items}\n\nIf it hasn't turned up in a few days, please let us know by replying to this email.",
+                'body'    => "Hi {customer_name},\n\nThe envelope with your {letter_item_names} from order #{order_number} reached your local post office and hasn't been scanned since, so it should be in your mailbox now. (Letters don't get a delivery scan, so we can't confirm it for certain.)\n\n{letter_items}\n\nIf it hasn't turned up in a few days, please let us know by replying to this email.",
             ),
         );
     }
@@ -1461,7 +1525,8 @@ class FST_Letters {
      *   one product, one of it      Blue Tang Sticker
      *   several of one product      3 stickers (3 × Blue Tang Sticker)
      *   different products          2 stickers (Blue Tang Sticker, Clownfish Sticker)
-     *   more than three products    5 stickers (A, B, C and 2 more)
+     *   more than three products    5 stickers (A, B, C and 2 more) — "more" counts
+     *                               stickers, like the number in front
      *   no product lines            the letter's own word (sticker / stickers / letter)
      * A very long name is cut short.
      *
@@ -1483,13 +1548,16 @@ class FST_Letters {
         }
 
         $parts = array();
+        $named = 0;
         foreach ( array_slice( $items, 0, 3 ) as $item ) {
             $qty     = max( 1, (int) $item['qty'] );
+            $named  += $qty;
             $parts[] = ( $qty > 1 ? $qty . ' × ' : '' ) . self::shorten_name( $item['name'], 45 );
         }
         $list = implode( ', ', $parts );
         if ( count( $items ) > 3 ) {
-            $list .= sprintf( ' and %d more', count( $items ) - 3 );
+            // The number in front counts pieces, so "more" does too.
+            $list .= sprintf( ' and %d more', $total - $named );
         }
         return sprintf( '%d %s (%s)', $total, self::items_noun( $contents ), $list );
     }
@@ -1591,14 +1659,53 @@ class FST_Letters {
     }
 
     /**
+     * The order has a letter (in use or replaced by a Resend) among its
+     * shipments.
+     *
+     * @param WC_Order $order
+     * @return bool
+     */
+    public static function order_has_letter( $order ) {
+        foreach ( (array) FST_Shipment::get_by_order( $order->get_id() ) as $row ) {
+            if ( self::is_letter_shipment( $row ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether an automatic status change of this order holds back
+     * WooCommerce's "Completed order" e-mail:
+     *   - every shipment is a letter: always (the customer has the
+     *     letter's own two e-mails);
+     *   - a package AND a letter: only when the owner ticked the Letters
+     *     setting "quiet_completed_with_package" (off by default — then
+     *     the order gets the e-mail exactly as a package order does);
+     *   - no letter: never.
+     *
+     * @param WC_Order $order
+     * @return bool
+     */
+    public static function holds_back_for( $order ) {
+        if ( self::order_has_only_letters( $order ) ) {
+            return true;
+        }
+        return 'yes' === self::setting( 'quiet_completed_with_package' ) && self::order_has_letter( $order );
+    }
+
+    /**
      * Run a status change the LETTER FLOW makes (Shipped at print,
      * Completed when the letter counts as delivered). For an order whose
      * every shipment is a letter, WooCommerce's "Completed order" e-mail
      * (and any id added through `fst_letter_quiet_emails`) is held back
      * for exactly this change: the customer gets the letter's own two
      * e-mails and nothing else. An order that also has a package is not
-     * touched — it gets what any package order gets. Nothing is switched
-     * off site-wide, and a status the owner changes by hand never comes
+     * touched — it gets what any package order gets — unless the owner
+     * ticked "quiet_completed_with_package" (holds_back_for()); with that
+     * ticked FST_Tracker also sends a package's own automatic completion
+     * of an order that has a letter through here. Nothing is switched off
+     * site-wide, and a status the owner changes by hand never comes
      * through here.
      *
      * WooCommerce sends its status e-mails inside the status change (the
@@ -1611,7 +1718,7 @@ class FST_Letters {
      * @return mixed What $change returns.
      */
     public static function quietly( $order, $change ) {
-        if ( ! self::order_has_only_letters( $order ) ) {
+        if ( ! self::holds_back_for( $order ) ) {
             return call_user_func( $change );
         }
 
@@ -1854,7 +1961,57 @@ class FST_Letters {
         ) ) {
             return 'delivered';
         }
+        // Counted once, delivered for good: a timing setting changed
+        // since, or a scan that showed up late, must not take it back —
+        // cron counts a letter once, so nothing would complete the order
+        // afterwards. A forward / return scan (Exception) still does.
+        if ( 'active' === $state && ! empty( $letter->delivered_counted_at )
+            && in_array( $shipment->status, array( 'in_transit', 'out_for_delivery', 'likely_delivered' ), true ) ) {
+            return 'delivered';
+        }
         return 'active' === $state ? 'pending' : 'none';
+    }
+
+    /**
+     * The sticker lines of an order that still wait for a letter to be
+     * MADE: the order is flagged "sticker goes by letter" (FisHotel
+     * Misc), has sticker lines, and no letter is on it yet. Such lines
+     * are not delivered by a box that happens to list them (a supplier's
+     * package added with every line ticked): the sticker is not in that
+     * box. FST_Tracker::is_order_fully_delivered() reads this.
+     *
+     * Orders placed before the letters arrived on this site (option
+     * `fst_letters_since`, set by the DB upgrade) keep the old rule:
+     * their sticker may have been mailed by hand already.
+     *
+     * @param WC_Order $order
+     * @return int[] Item ids; empty when nothing waits.
+     */
+    public static function lines_waiting_for_a_letter( $order ) {
+        if ( ! $order || ! $order->get_meta( self::STICKER_META ) || self::order_has_letter( $order ) ) {
+            return array();
+        }
+        $since   = (int) get_option( 'fst_letters_since', 0 );
+        $created = method_exists( $order, 'get_date_created' ) ? $order->get_date_created() : null;
+        if ( $since > 0 && is_object( $created ) && method_exists( $created, 'getTimestamp' ) && $created->getTimestamp() < $since ) {
+            return array();
+        }
+        return self::sticker_line_item_ids( $order );
+    }
+
+    /**
+     * The letter box's line while no letter is made on an order that
+     * waits for one (pure).
+     *
+     * @param int[]  $waiting      lines_waiting_for_a_letter().
+     * @param string $order_status The order's status.
+     * @return string
+     */
+    public static function no_letter_line( array $waiting, $order_status ) {
+        if ( ! $waiting || in_array( $order_status, array( 'completed', 'refunded', 'cancelled', 'failed' ), true ) ) {
+            return '';
+        }
+        return 'The order can only complete after this sticker letter is mailed.';
     }
 
     /**
@@ -1898,6 +2055,9 @@ class FST_Letters {
             $what = self::contents_phrase( (object) array( 'contents' => $contents ) );
             return ucfirst( $what ) . ' printed. The order will be marked Shipped when the rest of the order has a tracking number.';
         }
+        if ( 'completed' === $order_status ) {
+            return 'Click Mark mailed once it is in the mail: the customer is told then.';
+        }
         return 'Click Mark mailed once it is in the mail: the customer is told then, and the order can only complete after that.';
     }
 
@@ -1917,9 +2077,12 @@ class FST_Letters {
      * @param bool|string $rest          rest_of_order(): true = nothing else is
      *                                   outstanding; 'package' = a package is still on
      *                                   its way; false = a line has no shipment yet.
+     * @param bool        $order_done    The order is Completed already (a Resend
+     *                                   afterwards): the line says when the letter
+     *                                   counts, nothing about the order.
      * @return string '' when the letter is neither scanned there nor mailed.
      */
-    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '', $rest = true ) {
+    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '', $rest = true, $order_done = false ) {
         $fmt = static function ( $mysql ) {
             return gmdate( 'm-d-y g:i A', self::to_time( $mysql ) );
         };
@@ -1943,6 +2106,9 @@ class FST_Letters {
             $waits = '. The order completes once the rest of the order has a tracking number and is delivered.';
         }
 
+        if ( $order_done ) {
+            return $line . ( self::to_time( $now ) >= self::to_time( $at ) ? 'counted' : 'counts' ) . ' as delivered ' . $fmt( $at ) . $tail;
+        }
         if ( self::to_time( $now ) >= self::to_time( $at ) ) {
             return $line . 'counted as delivered ' . $fmt( $at ) . $tail . $waits;
         }
@@ -2127,6 +2293,8 @@ class FST_Letters {
      * Raise admin flags:
      *  - no_scan: mailed N days ago (default 5) and still zero scans.
      *  - stale:   N days (default 14) after mailing with no delivery-ish status.
+     * (A third flag, exception, is raised by handle_status_change() the
+     * moment USPS forwards or returns a letter.)
      * Flags are admin-only. Customers never hear about them.
      *
      * Only while IV-MTR is set up and verified (FST_IVMTR::is_ready()), and
@@ -2156,12 +2324,12 @@ class FST_Letters {
              AND s.last_checked IS NOT NULL
              AND l.mailed_at < DATE_SUB(%s, INTERVAL %d DAY)
              AND s.status NOT IN ('out_for_delivery','likely_delivered')
-             AND l.flag != 'stale'",
+             AND l.flag NOT IN ('stale','exception')",
             $now,
             $stale
         ) );
         foreach ( $stale_rows as $row ) {
-            self::raise_flag( $row, 'stale', sprintf( 'No delivery-type scan %d days after mailing.', $stale ) );
+            self::raise_flag( $row, 'stale', sprintf( 'No scan at the customer\'s post office %d days after mailing.', $stale ) );
         }
 
         // 5-day no-scan.
@@ -2176,7 +2344,7 @@ class FST_Letters {
             $no_scan
         ) );
         foreach ( $no_scan_rows as $row ) {
-            self::raise_flag( $row, 'no_scan', sprintf( 'No USPS scans %d days after mailing. It may have been hand-sorted (invisible to IV-MTR).', $no_scan ) );
+            self::raise_flag( $row, 'no_scan', sprintf( 'No USPS scans %d days after mailing. It may have been sorted by hand, which gets no scans.', $no_scan ) );
         }
     }
 

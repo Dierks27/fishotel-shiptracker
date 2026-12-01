@@ -335,8 +335,10 @@ class FST_Tracker {
                 );
                 $this->log( sprintf( 'Order %d: skipped auto-shipped (partial shipment)', $shipment->order_id ) );
             } elseif ( $target_status !== $current ) {
-                $order->set_status( $target_status, sprintf( 'ShipTracker: shipment %s', FST_Carrier::get_status_label( $new_status ) ) );
-                $order->save();
+                $this->change_order_status( $order, $target_status, static function () use ( $order, $target_status, $new_status ) {
+                    $order->set_status( $target_status, sprintf( 'ShipTracker: shipment %s', FST_Carrier::get_status_label( $new_status ) ) );
+                    $order->save();
+                } );
                 $this->log( sprintf( 'Order %d status changed to %s', $shipment->order_id, $target_status ) );
             }
         }
@@ -353,10 +355,12 @@ class FST_Tracker {
              && '1' === (string) get_option( 'fst_auto_complete_orders', '1' )
              && $this->is_order_fully_delivered( $order )
              && 'completed' !== $order->get_status() ) {
-            $order->update_status(
-                'completed',
-                'ShipTracker: all shipments delivered — order auto-completed.'
-            );
+            $this->change_order_status( $order, 'completed', static function () use ( $order ) {
+                $order->update_status(
+                    'completed',
+                    'ShipTracker: all shipments delivered — order auto-completed.'
+                );
+            } );
         }
 
         // Send SMS notification via email-to-SMS gateway.
@@ -364,6 +368,27 @@ class FST_Tracker {
 
         // Fire action hook for extensibility.
         do_action( 'fst_status_changed', $shipment, $old_status, $new_status, $order );
+    }
+
+    /**
+     * Run a status change a PACKAGE's tracking makes. Exactly the change
+     * itself, with one exception: an order that also has a sticker letter,
+     * being completed, while the owner ticked the Letters setting "do not
+     * send WooCommerce's Completed order e-mail on such orders" — then
+     * that e-mail is held back for this change (FST_Letters::quietly()).
+     * With the setting off (the default), or no letter on the order,
+     * nothing differs from 1.9.18.
+     *
+     * @param WC_Order $order
+     * @param string   $target The status being set.
+     * @param callable $change
+     */
+    private function change_order_status( $order, $target, $change ) {
+        if ( 'completed' === $target && class_exists( 'FST_Letters' ) && FST_Letters::holds_back_for( $order ) ) {
+            FST_Letters::quietly( $order, $change );
+            return;
+        }
+        call_user_func( $change );
     }
 
     /**
@@ -416,6 +441,29 @@ class FST_Tracker {
             false
         );
         return 'partial';
+    }
+
+    /**
+     * After an unmailed letter was removed from an order (a label made by
+     * mistake): if everything else was delivered meanwhile, the order
+     * completes now — nothing else would look at it again. The package
+     * rule, unchanged: Auto-Complete Orders on, Processing or Shipped,
+     * every line in a delivered shipment.
+     *
+     * @param WC_Order $order
+     * @return bool Completed now.
+     */
+    public function maybe_complete_after_letter_removed( $order ) {
+        if ( ! $order || '1' !== (string) get_option( 'fst_auto_complete_orders', '1' )
+            || ! in_array( $order->get_status(), array( 'processing', 'shipped' ), true )
+            || ! FST_Shipment::get_by_order( $order->get_id() )
+            || ! $this->is_order_fully_delivered( $order ) ) {
+            return false;
+        }
+        $this->change_order_status( $order, 'completed', static function () use ( $order ) {
+            $order->update_status( 'completed', 'ShipTracker: all shipments delivered — order auto-completed.' );
+        } );
+        return true;
     }
 
     /**
@@ -596,7 +644,9 @@ class FST_Tracker {
      * and then covers only the lines it lists (its order's sticker lines)
      * — a letter never stands for the whole order. While the letter in
      * use does not count yet, its lines are not delivered, even when a
-     * delivered box lists them too.
+     * delivered box lists them too. The same holds while a flagged order
+     * ("sticker goes by letter") has no letter yet
+     * (FST_Letters::lines_waiting_for_a_letter()).
      *
      * @param WC_Order $order
      * @return bool
@@ -647,6 +697,14 @@ class FST_Tracker {
         // every line ticked (or with no item list) lists the sticker line
         // too, but the sticker is in the envelope. Without a letter in
         // use on the order nothing changes for boxes.
+        //
+        // An order whose sticker goes by letter (FisHotel Misc's flag) and
+        // has no letter yet: its sticker lines wait for the letter to be
+        // made and mailed, so the order does not complete (and drop off
+        // the "Stickers to mail by letter" line) with the sticker unsent.
+        if ( ! $letter_ids && ! $letter_pending && class_exists( 'FST_Letters' ) ) {
+            $letter_pending = FST_Letters::lines_waiting_for_a_letter( $order );
+        }
         $letter_pending = array_diff( array_unique( $letter_pending ), $letter_ids );
         $delivered_ids  = array_unique( array_merge( array_diff( $delivered_ids, $letter_pending ), $letter_ids ) );
         $undelivered    = array_diff( $order_item_ids, $delivered_ids );

@@ -237,6 +237,14 @@ class WC_Order {
         return $this->billing_email;
     }
 
+    public function get_formatted_billing_full_name() {
+        return trim( $this->billing_first_name . ' Example' );
+    }
+
+    public function get_edit_order_url() {
+        return 'https://shop.example/wp-admin/post.php?post=' . $this->id . '&action=edit';
+    }
+
     public function __construct( $id, array $item_ids = array(), array $meta = array(), $status = 'processing' ) {
         $this->id       = (int) $id;
         $this->item_ids = $item_ids;

@@ -305,13 +305,26 @@ fst_assert_same( 'shipped', $o->get_status(), '... Shipped' );
 fst_mx_package_delivered( $o );
 fst_assert_same( 'completed', $o->get_status(), '... then the package is delivered: Completed (by the package rule, unchanged)' );
 
-// The box was delivered before any letter existed: completed, and stays.
+// The box was delivered before any letter existed: the order waits for the
+// sticker letter (the reviews of 1 Dec: it used to complete here, with the
+// sticker never mailed and the order gone from the "Stickers to mail by
+// letter" line). letters-review2-test.php has the rule in full.
 $o = fst_mx_order( 140 );
 fst_mx_box( $o, array( 1401, 1402 ) );
 fst_mx_package_delivered( $o );
-fst_assert_same( 'completed', $o->get_status(), 'every line ticked and delivered before any letter was printed: Completed (as on 1.9.18)' );
+fst_assert_same( 'shipped', $o->get_status(), 'every line ticked and delivered before any letter was printed: stays Shipped (the sticker is still to mail)' );
 $l = fst_mx_print( $o );
-fst_assert_same( 'completed', $o->get_status(), '... a letter printed afterwards does not knock it back' );
+fst_assert_same( 'shipped', $o->get_status(), '... the letter printed afterwards: still Shipped' );
+fst_mx_mailed( $l, '2026-12-09 10:00:00' );
+fst_assert_same( 'completed', fst_mx_cron( $l ), '... mailed, 11 days on: the letter completes the order (the same end as letter first)' );
+
+// An order that was completed by hand stays Completed whatever the letter does.
+$o = fst_mx_order( 141 );
+fst_mx_box( $o, array( 1411, 1412 ) );
+fst_mx_package_delivered( $o );
+$o->update_status( 'completed', 'by hand' );
+$l = fst_mx_print( $o );
+fst_assert_same( 'completed', $o->get_status(), 'Completed by hand before any letter: a letter printed afterwards does not knock it back' );
 fst_mx_mailed( $l, '2026-12-19 10:00:00' );
 fst_assert_same( 'completed', $o->get_status(), '... nor does Mark mailed' );
 
@@ -330,7 +343,18 @@ $l = fst_mx_print( $o );
 $wpdb->update( 'wp_fst_letters', array( 'state' => 'voided' ), array( 'id' => $l->id ) );
 $wpdb->delete( 'wp_fst_shipments', array( 'id' => $l->shipment_id ) );
 fst_mx_package_delivered( $o );
-fst_assert_same( 'completed', $o->get_status(), 'the letter was removed (voided), the package is delivered: Completed' );
+fst_assert_same( 'shipped', $o->get_status(), 'the letter was removed (voided), the package is delivered: the order waits for a new letter (its sticker is still to mail)' );
+$o = fst_mx_order( 161 );
+unset( $fst_test_orders[161] );
+$o = new WC_Order( 161, array( 1611, 1612 ), array(), 'processing' ); // Not flagged: the sticker goes in the shop's box.
+$o->item_meta[1612]   = array( '_fh_sticker' => 'free' );
+$fst_test_orders[161] = $o;
+fst_mx_box( $o, array( 1611, 1612 ) );
+$l = fst_mx_print( $o );
+$wpdb->update( 'wp_fst_letters', array( 'state' => 'voided' ), array( 'id' => $l->id ) );
+$wpdb->delete( 'wp_fst_shipments', array( 'id' => $l->shipment_id ) );
+fst_mx_package_delivered( $o );
+fst_assert_same( 'completed', $o->get_status(), 'an order that was never flagged for a letter: a letter made by mistake and removed no longer holds it' );
 
 $o   = fst_mx_order( 170 );
 fst_mx_box( $o, array( 1701 ) );
@@ -364,11 +388,13 @@ fst_assert_same( 'shipped', $o->get_status(), 'no letter at all: Shipped from th
 fst_mx_package_delivered( $o );
 fst_assert_same( 'completed', $o->get_status(), '... Completed when it is delivered' );
 $o = fst_mx_order( 191 );
+$o->delete_meta_data( FST_Letters::STICKER_META ); // A package order: no sticker by letter.
 fst_mx_form( $o );
 fst_mx_package_delivered( $o );
 fst_assert_same( 'completed', $o->get_status(), 'a delivered box with every line and no letter: Completed' );
 $wpdb->insert( 'wp_fst_shipments', array( 'order_id' => 192, 'tracking_number' => '1ZTESTOLD0000000192', 'carrier' => 'ups', 'status' => 'delivered', 'line_item_ids' => null ) );
 $o = fst_mx_order( 192, 'shipped' );
+$o->delete_meta_data( FST_Letters::STICKER_META );
 fst_assert_same( true, $delivered->invoke( $tracker, $o ), 'an old delivered box with no item list still covers its whole order' );
 
 // ---------------------------------------------------------------------------

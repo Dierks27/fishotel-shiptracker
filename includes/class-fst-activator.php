@@ -10,6 +10,17 @@ defined( 'ABSPATH' ) || exit;
 class FST_Activator {
 
     /**
+     * Which shape of wp_fst_letters this code needs (option
+     * `fst_letters_schema`). '2' = with mailed_emailed_at and
+     * local_emailed_at. Several builds were called "1.10.0 / DB 1.5.0"
+     * while letters were being finished, and the first ones made the table
+     * without those two columns; a site that ever ran one of them would
+     * otherwise never get them (its DB version is 1.5.0 already) and the
+     * customer's two letter e-mails would silently never go.
+     */
+    const LETTERS_SCHEMA = '2';
+
+    /**
      * Run on plugin activation.
      */
     public static function activate() {
@@ -20,6 +31,8 @@ class FST_Activator {
 
         self::create_tables();
         self::seed_letter_serial();
+        add_option( 'fst_letters_since', time() );
+        update_option( 'fst_letters_schema', self::LETTERS_SCHEMA );
         self::set_default_options();
         self::schedule_events();
 
@@ -66,6 +79,22 @@ class FST_Activator {
             }
 
             update_option( 'fst_db_version', FST_DB_VERSION );
+            update_option( 'fst_letters_schema', self::LETTERS_SCHEMA );
+        } elseif ( self::LETTERS_SCHEMA !== (string) get_option( 'fst_letters_schema', '' ) ) {
+            // DB 1.5.0 already, from an earlier 1.10.0 build: run the table
+            // definitions once more (dbDelta only adds what is missing —
+            // here the two e-mail columns of wp_fst_letters). An
+            // autoloaded option, so this costs no query on later loads.
+            self::create_tables();
+            self::seed_letter_serial();
+            update_option( 'fst_letters_schema', self::LETTERS_SCHEMA );
+        }
+
+        // When letters arrived on this site (kept once, never moved): an
+        // order placed before keeps the completion rule it was placed
+        // under (FST_Letters::lines_waiting_for_a_letter()).
+        if ( false === get_option( 'fst_letters_since', false ) ) {
+            add_option( 'fst_letters_since', time() );
         }
 
         // Fix: if polling_interval was set to a value below the HTML5 min (300),

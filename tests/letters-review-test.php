@@ -300,7 +300,7 @@ echo "\n7. Words the customer and the owner read\n";
 // ---------------------------------------------------------------------------
 $tpl = FST_Letters::default_templates();
 fst_assert_same( 0, preg_match( '/when it\'s close/i', $tpl['in_transit']['body'] ), 'the "mailed" e-mail no longer promises a note "when it\'s close"' );
-fst_assert_same( 1, preg_match( '/one more update from us at most/i', $tpl['in_transit']['body'] ), '... it says there is one more update at most (true with scans on or off)' );
+fst_assert_same( 1, preg_match( '/at most one more update about this envelope/i', $tpl['in_transit']['body'] ), '... it says there is one more update at most (true with scans on or off)' );
 fst_assert_same( 0, preg_match( '/\{tracking_progress\}/', $tpl['in_transit']['body'] ), '... and shows no step-by-step progress bar' );
 
 $two = fst_rv_order( 370, array( 371 => 'sticker' ), 'processing', array( FST_Letters::STICKER_META => '2' ) );

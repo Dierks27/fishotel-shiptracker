@@ -20,6 +20,7 @@ class FST_Letters_Admin {
         add_action( 'wp_ajax_fst_letter_mark_mailed', array( $this, 'ajax_mark_mailed' ) );
         add_action( 'wp_ajax_fst_letter_void', array( $this, 'ajax_void' ) );
         add_action( 'wp_ajax_fst_letter_resend', array( $this, 'ajax_resend' ) );
+        add_action( 'wp_ajax_fst_letter_remove', array( $this, 'ajax_remove' ) );
         add_action( 'wp_ajax_fst_letter_dismiss_flag', array( $this, 'ajax_dismiss_flag' ) );
         add_action( 'wp_ajax_fst_test_ivmtr', array( $this, 'ajax_test_ivmtr' ) );
 
@@ -132,7 +133,7 @@ class FST_Letters_Admin {
                     <?php
                     // When the letter counts as delivered (and the order can complete).
                     $completion = 'active' === $letter->state && in_array( $shipment->status, array( 'in_transit', 'out_for_delivery', 'likely_delivered' ), true )
-                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at, FST_Letters::rest_of_order( $order ) )
+                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at, FST_Letters::rest_of_order( $order ), 'completed' === $order->get_status() )
                         : '';
                     if ( '' !== $completion ) :
                         ?>
@@ -152,7 +153,15 @@ class FST_Letters_Admin {
                     <?php endif; ?>
                     <?php if ( $letter->flag && ! $letter->flag_dismissed ) : ?>
                         <div style="font-size:12px;color:#b32d2e;margin-top:4px;font-weight:600;">
-                            <?php echo 'stale' === $letter->flag ? esc_html( sprintf( __( 'No scan at the customer\'s post office after %d+ days', 'fishotel-shiptracker' ), (int) FST_Letters::setting( 'stale_days' ) ) ) : esc_html__( 'No USPS scans yet', 'fishotel-shiptracker' ); ?>
+                            <?php
+                            if ( 'exception' === $letter->flag ) {
+                                esc_html_e( 'USPS is forwarding this letter or returning it. Ask the customer, then use Resend.', 'fishotel-shiptracker' );
+                            } elseif ( 'stale' === $letter->flag ) {
+                                echo esc_html( sprintf( __( 'No scan at the customer\'s post office after %d+ days', 'fishotel-shiptracker' ), (int) FST_Letters::setting( 'stale_days' ) ) );
+                            } else {
+                                esc_html_e( 'No USPS scans yet', 'fishotel-shiptracker' );
+                            }
+                            ?>
                         </div>
                     <?php endif; ?>
 
@@ -162,6 +171,7 @@ class FST_Letters_Admin {
                             <?php if ( ! $letter->mailed_at ) : ?>
                                 <button type="button" class="button button-small button-primary fst-letter-action" data-action="fst_letter_mark_mailed" data-letter="<?php echo esc_attr( $letter->id ); ?>"><?php esc_html_e( 'Mark mailed', 'fishotel-shiptracker' ); ?></button>
                                 <button type="button" class="button button-small fst-letter-action" data-action="fst_letter_void" data-letter="<?php echo esc_attr( $letter->id ); ?>" data-confirm="<?php esc_attr_e( 'Void this barcode and assign a NEW serial? Throw away any labels already printed with the old barcode.', 'fishotel-shiptracker' ); ?>"><?php esc_html_e( 'Void & regenerate', 'fishotel-shiptracker' ); ?></button>
+                                <button type="button" class="button-link button-link-delete fst-letter-action" style="font-size:12px;" data-action="fst_letter_remove" data-letter="<?php echo esc_attr( $letter->id ); ?>" data-confirm="<?php esc_attr_e( 'Remove this letter from the order? Only if the label was made by mistake: throw the printed label away. The customer is not told.', 'fishotel-shiptracker' ); ?>"><?php esc_html_e( 'Remove letter', 'fishotel-shiptracker' ); ?></button>
                             <?php else : ?>
                                 <button type="button" class="button button-small fst-letter-action" data-action="fst_letter_resend" data-letter="<?php echo esc_attr( $letter->id ); ?>" data-confirm="<?php esc_attr_e( 'Create a fresh letter (new barcode) to resend?', 'fishotel-shiptracker' ); ?>"><?php esc_html_e( 'Resend', 'fishotel-shiptracker' ); ?></button>
                             <?php endif; ?>
@@ -170,9 +180,17 @@ class FST_Letters_Admin {
                 </div>
             <?php endforeach; ?>
 
+            <?php
+            // No letter made yet on an order that waits for one.
+            $waits_line = $has_active ? '' : FST_Letters::no_letter_line( FST_Letters::lines_waiting_for_a_letter( $order ), $order->get_status() );
+            if ( '' !== $waits_line ) :
+                ?>
+                <p class="fst-letter-waits" style="margin:0 0 8px;font-size:12px;color:#1d2327;"><?php echo esc_html( $waits_line ); ?></p>
+            <?php endif; ?>
+
             <?php if ( ! $has_active || ! FST_Letters::get_active_unmailed_letter( $order_id ) ) : ?>
                 <p style="margin:0 0 6px;">
-                    <label for="fst-letter-contents" style="font-size:12px;"><?php esc_html_e( 'What is inside, in one word (for notes; the emails name the sticker lines themselves):', 'fishotel-shiptracker' ); ?></label>
+                    <label for="fst-letter-contents" style="font-size:12px;"><?php esc_html_e( 'What is inside, in one word (sticker, stickers):', 'fishotel-shiptracker' ); ?></label>
                     <input type="text" id="fst-letter-contents" class="widefat" value="<?php echo esc_attr( FST_Letters::default_contents( $order ) ); ?>">
                 </p>
                 <button type="button" class="button <?php echo $is_sticker && ! $has_active ? 'button-primary' : ''; ?> widefat" id="fst-letter-create" <?php disabled( is_wp_error( $settings_ok ) ); ?><?php if ( $has_active ) : ?> data-confirm="<?php esc_attr_e( 'Make a SECOND letter with a new barcode for this order? Only for a second envelope. To replace a lost letter, use Resend.', 'fishotel-shiptracker' ); ?>"<?php endif; ?>>
@@ -248,7 +266,7 @@ class FST_Letters_Admin {
                     var $btn = $(this);
                     var confirmMsg = $btn.data('confirm');
                     if (confirmMsg && !window.confirm(confirmMsg)) return;
-                    var opensLabel = $btn.data('action') !== 'fst_letter_mark_mailed';
+                    var opensLabel = $btn.data('action') !== 'fst_letter_mark_mailed' && $btn.data('action') !== 'fst_letter_remove';
                     var win = opensLabel ? window.open('', LABEL_WIN) : null;
                     $btn.prop('disabled', true);
                     $.post(fst_admin.ajax_url, {
@@ -346,6 +364,16 @@ class FST_Letters_Admin {
         ) );
     }
 
+    public function ajax_remove() {
+        $this->guard();
+        $letter = $this->letter_from_request();
+        $result = FST_Letters::remove_unmailed( $letter->id );
+        if ( is_wp_error( $result ) ) {
+            wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+        }
+        wp_send_json_success();
+    }
+
     public function ajax_dismiss_flag() {
         $this->guard();
         $letter = $this->letter_from_request();
@@ -383,7 +411,7 @@ class FST_Letters_Admin {
             <div class="notice notice-error" id="fst-ivmtr-broken">
                 <p><strong><?php esc_html_e( 'ShipTracker: the USPS scan login stopped working', 'fishotel-shiptracker' ); ?></strong></p>
                 <p><?php printf(
-                    esc_html__( 'On %1$s USPS refused the IV-MTR login (%2$s). Letter scans are switched off so the password is not tried again and again. Check the BCG password under ShipTracker > Settings > Letters, save it, then click "Test IV-MTR connection". Letters still work meanwhile: they count as delivered %3$d days after you mark them mailed.', 'fishotel-shiptracker' ),
+                    esc_html__( 'On %1$s USPS refused the scan login (%2$s). The password is probably wrong or has expired. Letter scans are switched off so it is not tried again and again. Check the BCG password under ShipTracker > Settings > Letters, save it, then click "Test IV-MTR connection". Letters still work meanwhile: they count as delivered %3$d days after you mark them mailed.', 'fishotel-shiptracker' ),
                     esc_html( (string) $broken['at'] ),
                     esc_html( rtrim( (string) $broken['message'], '.' ) ),
                     (int) FST_Letters::no_scan_delivered_days()
@@ -410,7 +438,10 @@ class FST_Letters_Admin {
                     <li data-letter="<?php echo esc_attr( $letter->id ); ?>">
                         <a href="<?php echo esc_url( $order->get_edit_order_url() ); ?>">#<?php echo esc_html( $order->get_order_number() ); ?></a>
                         <?php echo esc_html( $order->get_formatted_billing_full_name() ); ?> &mdash;
-                        <?php if ( 'stale' === $letter->flag ) : ?>
+                        <?php if ( 'exception' === $letter->flag ) : ?>
+                            <?php printf( esc_html__( '%1$s mailed %2$s: USPS is forwarding it to a new address or returning it to you, so the order will not complete by itself. Ask the customer for the right address, then resend it.', 'fishotel-shiptracker' ), esc_html( ucfirst( $letter->contents ) ), esc_html( $letter->mailed_at ? date_i18n( get_option( 'date_format' ), strtotime( $letter->mailed_at ) ) : '' ) ); ?>
+                            <button type="button" class="button button-small button-primary fst-flag-action" data-action="fst_letter_resend"><?php printf( esc_html__( 'Resend %s', 'fishotel-shiptracker' ), esc_html( $letter->contents ) ); ?></button>
+                        <?php elseif ( 'stale' === $letter->flag ) : ?>
                             <?php printf( esc_html__( '%1$s mailed %2$s, no scan at the customer\'s post office after %3$d days. Ask the customer; if it has not come, resend it.', 'fishotel-shiptracker' ), esc_html( ucfirst( $letter->contents ) ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $letter->mailed_at ) ) ), (int) FST_Letters::setting( 'stale_days' ) ); ?>
                             <button type="button" class="button button-small button-primary fst-flag-action" data-action="fst_letter_resend"><?php printf( esc_html__( 'Resend %s', 'fishotel-shiptracker' ), esc_html( $letter->contents ) ); ?></button>
                         <?php else : ?>
@@ -910,7 +941,7 @@ class FST_Letters_Admin {
         <h3><?php esc_html_e( 'Letter emails', 'fishotel-shiptracker' ); ?></h3>
         <div class="description" id="fst-letter-email-help" style="max-width:900px;">
             <p><?php esc_html_e( 'The customer gets two e-mails about a letter, no more: "we mailed it" when you click Mark mailed, and "your local post office has it" the first time USPS scans the letter at the customer\'s own post office. A letter that never gets that scan sends only the first one. Both name the products in the envelope and show them in a small list.', 'fishotel-shiptracker' ); ?></p>
-            <p><?php esc_html_e( 'On an order with only a sticker letter, WooCommerce\'s "Completed order" e-mail is not sent when the letter completes the order (your own status changes by hand still send it). An order that also has a package gets the package\'s usual e-mails and the usual "Completed order" e-mail, plus these two.', 'fishotel-shiptracker' ); ?></p>
+            <p><?php esc_html_e( 'On an order with only a sticker letter, WooCommerce\'s "Completed order" e-mail is not sent when the letter completes the order (your own status changes by hand still send it). An order that also has a package gets the package\'s usual e-mails and the usual "Completed order" e-mail, plus these two (see the tick box "An order with a package and a sticker letter" below if that is one e-mail too many).', 'fishotel-shiptracker' ); ?></p>
             <p><?php printf( esc_html__( 'The order status: the first print of a letter label marks the order Shipped when every item on it has a shipment (otherwise it becomes Shipped when the rest gets its tracking number). A letter counts as delivered %1$d hours after its last scan at the customer\'s post office, or %2$d days after you mark it mailed if it never gets one; with Auto-Complete Orders on, the order is then completed once everything else on it is delivered too.', 'fishotel-shiptracker' ), (int) FST_Letters::complete_after_hours(), (int) FST_Letters::no_scan_delivered_days() ); ?></p>
             <p><strong><?php esc_html_e( 'Words you can use in the subject and the text:', 'fishotel-shiptracker' ); ?></strong></p>
             <ul style="list-style:disc;margin-left:1.5em;">
@@ -943,15 +974,32 @@ class FST_Letters_Admin {
                         <label><input type="checkbox" name="fst_letter[email_<?php echo esc_attr( $key ); ?>]" value="yes" <?php checked( $s[ 'email_' . $key ], 'yes' ); ?>> <?php esc_html_e( 'Email the customer', 'fishotel-shiptracker' ); ?></label>
                         <span class="description">&nbsp;<?php echo esc_html( $row[1] ); ?></span>
                         <p><input type="text" class="large-text" name="fst_letter_email_templates[<?php echo esc_attr( $key ); ?>][subject]" value="<?php echo esc_attr( $tpl['subject'] ?? '' ); ?>" placeholder="<?php echo esc_attr( $defaults[ $key ]['subject'] ); ?>"></p>
-                        <textarea class="large-text" rows="9" name="fst_letter_email_templates[<?php echo esc_attr( $key ); ?>][body]" placeholder="<?php echo esc_attr( $defaults[ $key ]['body'] ); ?>"><?php echo esc_textarea( $tpl['body'] ?? '' ); ?></textarea>
+                        <textarea class="large-text" rows="12" name="fst_letter_email_templates[<?php echo esc_attr( $key ); ?>][body]" placeholder="<?php echo esc_attr( $defaults[ $key ]['body'] ); ?>"><?php echo esc_textarea( $tpl['body'] ?? '' ); ?></textarea>
+                        <p><button type="button" class="button-link fst-letter-use-default"><?php esc_html_e( 'Start from this wording (copies the grey subject and text into the boxes so you can change a word)', 'fishotel-shiptracker' ); ?></button></p>
                     </td>
                 </tr>
             <?php endforeach; ?>
             <tr>
+                <th scope="row"><?php esc_html_e( 'An order with a package and a sticker letter', 'fishotel-shiptracker' ); ?></th>
+                <td><label><input type="checkbox" id="fst_letter_quiet_completed" name="fst_letter[quiet_completed_with_package]" value="yes" <?php checked( $s['quiet_completed_with_package'], 'yes' ); ?>> <?php esc_html_e( 'Do not send WooCommerce\'s "Completed order" e-mail when ShipTracker completes such an order', 'fishotel-shiptracker' ); ?></label>
+                    <p class="description"><?php esc_html_e( 'Not ticked: the order gets that e-mail once, when the last of the two has arrived, exactly as an order with only a package does. Ticked: the customer gets only the package\'s own e-mails and the letter\'s two. Orders with no letter are never touched, and an order you set to Completed by hand always sends it.', 'fishotel-shiptracker' ); ?></p></td>
+            </tr>
+            <tr>
                 <th scope="row"><?php esc_html_e( 'Admin flag emails', 'fishotel-shiptracker' ); ?></th>
-                <td><label><input type="checkbox" name="fst_letter[email_admin_flags]" value="yes" <?php checked( $s['email_admin_flags'], 'yes' ); ?>> <?php esc_html_e( 'Email the site admin when a letter is flagged (no scans / needs resend)', 'fishotel-shiptracker' ); ?></label></td>
+                <td><label><input type="checkbox" name="fst_letter[email_admin_flags]" value="yes" <?php checked( $s['email_admin_flags'], 'yes' ); ?>> <?php esc_html_e( 'Email the site admin when a letter is flagged (no scans / needs resend / forwarded or returned)', 'fishotel-shiptracker' ); ?></label></td>
             </tr>
         </table>
+
+        <script>
+        jQuery(function ($) {
+            // Copy the grey default wording into empty boxes, to edit from.
+            $('.fst-letter-use-default').on('click', function () {
+                $(this).closest('td').find('input[type="text"], textarea').each(function () {
+                    if ('' === $(this).val()) { $(this).val($(this).attr('placeholder')); }
+                });
+            });
+        });
+        </script>
 
         <?php FST_IVMTR::render_settings_section( $s ); ?>
         <?php
@@ -987,6 +1035,7 @@ class FST_Letters_Admin {
             'email_likely_delivered' => ! empty( $in['email_likely_delivered'] ) ? 'yes' : 'no',
             'email_admin_flags'      => ! empty( $in['email_admin_flags'] ) ? 'yes' : 'no',
             'reply_to'               => self::clean_reply_to( $in['reply_to'] ?? '' ),
+            'quiet_completed_with_package' => ! empty( $in['quiet_completed_with_package'] ) ? 'yes' : 'no',
             'opcode_map'             => sanitize_textarea_field( $in['opcode_map'] ?? '' ),
         );
         if ( '' === $new['barcode_id'] ) {
@@ -1012,6 +1061,11 @@ class FST_Letters_Admin {
             if ( is_wp_error( $r ) ) {
                 set_transient( 'fst_letter_settings_error', $r->get_error_message(), 60 );
             }
+        }
+
+        // A "Replies go to" that is no e-mail address is not kept: say so.
+        if ( '' !== trim( (string) ( $in['reply_to'] ?? '' ) ) && '' === $new['reply_to'] ) {
+            set_transient( 'fst_letter_settings_error', '"Replies go to" was not saved: that is not an e-mail address.', 60 );
         }
 
         if ( $old['mid'] !== $new['mid'] && '' !== $old['mid'] ) {

@@ -378,7 +378,7 @@ class FST_REST_API {
 
         return new WP_REST_Response( array(
             'status'        => $updated->status,
-            'status_label'  => FST_Carrier::get_status_label( $updated->status ),
+            'status_label'  => FST_Carrier::get_status_label( $updated->status, $updated->carrier ),
             'status_detail' => $updated->status_detail,
         ), 200 );
     }
@@ -443,7 +443,7 @@ class FST_REST_API {
                 'tracking_number' => $s->tracking_number,
                 'carrier'         => $s->carrier,
                 'status'          => $s->status,
-                'status_label'    => FST_Carrier::get_status_label( $s->status ),
+                'status_label'    => FST_Carrier::get_status_label( $s->status, $s->carrier ),
                 'status_detail'   => $s->status_detail,
                 'est_delivery'    => $s->est_delivery,
                 'ship_date'       => $s->ship_date,

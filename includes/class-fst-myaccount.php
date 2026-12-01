@@ -136,9 +136,11 @@ class FST_MyAccount {
         $step_order = array_keys( $progress_steps );
         $current_step_index = $this->get_progress_index( $status, $step_order );
 
-        // USPS letters: letter wording, no carrier link, never "Delivered".
-        if ( class_exists( 'FST_Letters' ) && FST_Letters::is_letter_shipment( $shipment ) ) {
-            $carrier            = 'USPS Letter';
+        // USPS letters: letter wording, no carrier link, never "Delivered",
+        // and no "Tracking #" (the barcode digits work on no tracking page).
+        $is_letter = class_exists( 'FST_Letters' ) && FST_Letters::is_letter_shipment( $shipment );
+        if ( $is_letter ) {
+            $carrier            = 'USPS letter (First-Class Mail)';
             $carrier_url        = '';
             $progress_steps     = FST_Letters::progress_steps();
             $step_order         = array_keys( $progress_steps );
@@ -149,7 +151,7 @@ class FST_MyAccount {
         <div class="fst-shipment-card">
             <?php if ( $number > 0 ) : ?>
                 <div class="fst-shipment-card__header-label">
-                    <?php printf( esc_html__( 'Package %d', 'fishotel-shiptracker' ), $number ); ?>
+                    <?php $is_letter ? esc_html_e( 'Letter', 'fishotel-shiptracker' ) : printf( esc_html__( 'Package %d', 'fishotel-shiptracker' ), $number ); ?>
                 </div>
             <?php endif; ?>
 
@@ -171,6 +173,7 @@ class FST_MyAccount {
                     <span class="fst-shipment-card__label"><?php esc_html_e( 'Carrier', 'fishotel-shiptracker' ); ?></span>
                     <span class="fst-shipment-card__value"><?php echo esc_html( $carrier ); ?></span>
                 </div>
+                <?php if ( ! $is_letter ) : ?>
                 <div class="fst-shipment-card__info-row">
                     <span class="fst-shipment-card__label"><?php esc_html_e( 'Tracking #', 'fishotel-shiptracker' ); ?></span>
                     <span class="fst-shipment-card__value">
@@ -183,6 +186,7 @@ class FST_MyAccount {
                         <?php endif; ?>
                     </span>
                 </div>
+                <?php endif; ?>
                 <?php if ( ! empty( $shipment->ship_date ) ) : ?>
                     <div class="fst-shipment-card__info-row">
                         <span class="fst-shipment-card__label"><?php esc_html_e( 'Shipped', 'fishotel-shiptracker' ); ?></span>
