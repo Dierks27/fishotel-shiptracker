@@ -132,11 +132,20 @@ class FST_Letters_Admin {
                     <?php
                     // When the letter counts as delivered (and the order can complete).
                     $completion = 'active' === $letter->state && in_array( $shipment->status, array( 'in_transit', 'out_for_delivery', 'likely_delivered' ), true )
-                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at, FST_Letters::order_fully_covered( $order ) )
+                        ? FST_Letters::completion_line( $letter->final_scan_at, current_time( 'mysql' ), '1' === (string) get_option( 'fst_auto_complete_orders', '1' ), $letter->mailed_at, FST_Letters::rest_of_order( $order ) )
                         : '';
                     if ( '' !== $completion ) :
                         ?>
                         <div class="fst-letter-completes" style="font-size:12px;color:#1d2327;margin-top:4px;"><?php echo esc_html( $completion ); ?></div>
+                    <?php endif; ?>
+                    <?php
+                    // Not mailed yet: what happens next, in plain words.
+                    $next = ( 'active' === $letter->state && ! $letter->mailed_at )
+                        ? FST_Letters::unmailed_line( (bool) $letter->print_count, $order->get_status(), FST_Letters::order_fully_covered( $order ), $letter->contents )
+                        : '';
+                    if ( '' !== $next ) :
+                        ?>
+                        <div class="fst-letter-next" style="font-size:12px;color:#1d2327;margin-top:4px;"><?php echo esc_html( $next ); ?></div>
                     <?php endif; ?>
                     <?php if ( $letter->mailed_at && ! (int) $letter->scan_count && 'active' === $letter->state && ! FST_IVMTR::is_ready() ) : ?>
                         <div style="font-size:11px;color:#666;margin-top:2px;"><?php esc_html_e( 'USPS scans are switched off (Settings > Letters), so no scans show here.', 'fishotel-shiptracker' ); ?></div>
@@ -374,9 +383,10 @@ class FST_Letters_Admin {
             <div class="notice notice-error" id="fst-ivmtr-broken">
                 <p><strong><?php esc_html_e( 'ShipTracker: the USPS scan login stopped working', 'fishotel-shiptracker' ); ?></strong></p>
                 <p><?php printf(
-                    esc_html__( 'On %1$s USPS refused the IV-MTR login (%2$s). Letter scans are switched off so the password is not tried again and again. Check the BCG password under ShipTracker > Settings > Letters, save it, then click "Test IV-MTR connection". Letters still work meanwhile: they count as delivered 7 days after you mark them mailed.', 'fishotel-shiptracker' ),
+                    esc_html__( 'On %1$s USPS refused the IV-MTR login (%2$s). Letter scans are switched off so the password is not tried again and again. Check the BCG password under ShipTracker > Settings > Letters, save it, then click "Test IV-MTR connection". Letters still work meanwhile: they count as delivered %3$d days after you mark them mailed.', 'fishotel-shiptracker' ),
                     esc_html( (string) $broken['at'] ),
-                    esc_html( rtrim( (string) $broken['message'], '.' ) )
+                    esc_html( rtrim( (string) $broken['message'], '.' ) ),
+                    (int) FST_Letters::no_scan_delivered_days()
                 ); ?>
                 <a href="<?php echo esc_url( admin_url( 'admin.php?page=fst-settings&tab=letters' ) ); ?>"><?php esc_html_e( 'Letter settings', 'fishotel-shiptracker' ); ?></a></p>
             </div>
@@ -879,7 +889,12 @@ class FST_Letters_Admin {
             <tr>
                 <th scope="row"><label for="fst_letter_ld"><?php esc_html_e( 'Count a letter as delivered', 'fishotel-shiptracker' ); ?></label></th>
                 <td><input type="number" id="fst_letter_ld" min="1" name="fst_letter[likely_delivered_hours]" value="<?php echo esc_attr( $s['likely_delivered_hours'] ); ?>" class="small-text"> <?php esc_html_e( 'hours after its last scan at the customer\'s post office', 'fishotel-shiptracker' ); ?>
-                    <p class="description"><?php printf( esc_html__( 'Then the "should be in your mailbox" e-mail goes out and, with Auto-Complete Orders on, the order can complete. A letter that never gets a scan there (scans off, or sorted by hand) counts as delivered %d days after you mark it mailed.', 'fishotel-shiptracker' ), (int) FST_Letters::NO_SCAN_DELIVERED_DAYS ); ?></p></td>
+                    <p class="description"><?php esc_html_e( 'Then, with Auto-Complete Orders on, the order can complete. A later scan there starts the hours again.', 'fishotel-shiptracker' ); ?></p></td>
+            </tr>
+            <tr>
+                <th scope="row"><label for="fst_letter_dns"><?php esc_html_e( 'With no scan there, count it as delivered', 'fishotel-shiptracker' ); ?></label></th>
+                <td><input type="number" id="fst_letter_dns" min="<?php echo esc_attr( FST_Letters::NO_SCAN_DELIVERED_MIN ); ?>" max="<?php echo esc_attr( FST_Letters::NO_SCAN_DELIVERED_MAX ); ?>" step="1" name="fst_letter[delivered_no_scan_days]" value="<?php echo esc_attr( FST_Letters::no_scan_delivered_days() ); ?>" class="small-text"> <?php esc_html_e( 'days after you click Mark mailed', 'fishotel-shiptracker' ); ?>
+                    <p class="description"><?php printf( esc_html__( 'For a letter that never gets a scan at the customer\'s post office (USPS scans off, or sorted by hand). Whole days, %1$d to %2$d. The customer gets no e-mail at that point.', 'fishotel-shiptracker' ), (int) FST_Letters::NO_SCAN_DELIVERED_MIN, (int) FST_Letters::NO_SCAN_DELIVERED_MAX ); ?></p></td>
             </tr>
             <tr>
                 <th scope="row"><label for="fst_letter_ns"><?php esc_html_e( 'Flag "no scans" after', 'fishotel-shiptracker' ); ?></label></th>
@@ -887,28 +902,48 @@ class FST_Letters_Admin {
             </tr>
             <tr>
                 <th scope="row"><label for="fst_letter_stale"><?php esc_html_e( 'Offer "Resend" after', 'fishotel-shiptracker' ); ?></label></th>
-                <td><input type="number" id="fst_letter_stale" min="1" name="fst_letter[stale_days]" value="<?php echo esc_attr( $s['stale_days'] ); ?>" class="small-text"> <?php esc_html_e( 'days after mailing with no scan at the customer\'s post office (only while USPS scans are on)', 'fishotel-shiptracker' ); ?></td>
+                <td><input type="number" id="fst_letter_stale" min="1" name="fst_letter[stale_days]" value="<?php echo esc_attr( $s['stale_days'] ); ?>" class="small-text"> <?php esc_html_e( 'days after mailing with no scan at the customer\'s post office (a note for you, only while USPS scans are on)', 'fishotel-shiptracker' ); ?>
+                    <p class="description"><?php esc_html_e( 'By then the letter may already count as delivered and the order may be Completed. Resend still works on a Completed order and leaves it Completed.', 'fishotel-shiptracker' ); ?></p></td>
             </tr>
         </table>
 
         <h3><?php esc_html_e( 'Letter emails', 'fishotel-shiptracker' ); ?></h3>
-        <p class="description"><?php printf( esc_html__( 'Letters use their own email copy. The order status: the first print of a letter label marks the order Shipped when every item on it has a shipment (otherwise it is left as it is). USPS never scans a letter as delivered, so a letter counts as delivered %1$d hours after its last scan at the customer\'s post office, or %2$d days after you mark it mailed if it never gets one; with Auto-Complete Orders on, the order is then completed if everything else on it is delivered too. Shortcodes: {customer_name}, {order_number}, {letter_contents}, {tracking_progress}, {tracking_events}, {ship_date}. Leave blank for the default.', 'fishotel-shiptracker' ), (int) FST_Letters::complete_after_hours(), (int) FST_Letters::NO_SCAN_DELIVERED_DAYS ); ?></p>
+        <div class="description" id="fst-letter-email-help" style="max-width:900px;">
+            <p><?php esc_html_e( 'The customer gets two e-mails about a letter, no more: "we mailed it" when you click Mark mailed, and "your local post office has it" the first time USPS scans the letter at the customer\'s own post office. A letter that never gets that scan sends only the first one. Both name the products in the envelope and show them in a small list.', 'fishotel-shiptracker' ); ?></p>
+            <p><?php esc_html_e( 'On an order with only a sticker letter, WooCommerce\'s "Completed order" e-mail is not sent when the letter completes the order (your own status changes by hand still send it). An order that also has a package gets the package\'s usual e-mails and the usual "Completed order" e-mail, plus these two.', 'fishotel-shiptracker' ); ?></p>
+            <p><?php printf( esc_html__( 'The order status: the first print of a letter label marks the order Shipped when every item on it has a shipment (otherwise it becomes Shipped when the rest gets its tracking number). A letter counts as delivered %1$d hours after its last scan at the customer\'s post office, or %2$d days after you mark it mailed if it never gets one; with Auto-Complete Orders on, the order is then completed once everything else on it is delivered too.', 'fishotel-shiptracker' ), (int) FST_Letters::complete_after_hours(), (int) FST_Letters::no_scan_delivered_days() ); ?></p>
+            <p><strong><?php esc_html_e( 'Words you can use in the subject and the text:', 'fishotel-shiptracker' ); ?></strong></p>
+            <ul style="list-style:disc;margin-left:1.5em;">
+                <li><code>{letter_item_names}</code> &mdash; <?php esc_html_e( 'the products by name, written to follow "your": "Blue Tang Sticker", "3 stickers (3 × Blue Tang Sticker)", "2 stickers (Blue Tang Sticker, Clownfish Sticker)".', 'fishotel-shiptracker' ); ?></li>
+                <li><code>{letter_items_short}</code> &mdash; <?php esc_html_e( 'the short form for a subject line: "Blue Tang Sticker" or "3 stickers".', 'fishotel-shiptracker' ); ?></li>
+                <li><code>{letter_items}</code> &mdash; <?php esc_html_e( 'the list of what is in the envelope: picture, name and quantity. Put it on a line of its own.', 'fishotel-shiptracker' ); ?></li>
+                <li><code>{letter_contents}</code> &mdash; <?php esc_html_e( 'the one word from the order box ("sticker").', 'fishotel-shiptracker' ); ?></li>
+                <li><code>{customer_name}</code> <?php esc_html_e( '(first name, or "there")', 'fishotel-shiptracker' ); ?>, <code>{order_number}</code>, <code>{ship_date}</code>, <code>{tracking_events}</code>, <code>{tracking_progress}</code></li>
+            </ul>
+            <p><?php esc_html_e( 'Leave a subject or text empty to use the wording shown in grey.', 'fishotel-shiptracker' ); ?></p>
+        </div>
         <table class="form-table">
+            <tr>
+                <th scope="row"><label for="fst_letter_reply_to"><?php esc_html_e( 'Replies go to', 'fishotel-shiptracker' ); ?></label></th>
+                <td><input type="email" id="fst_letter_reply_to" class="regular-text" name="fst_letter[reply_to]" value="<?php echo esc_attr( $s['reply_to'] ); ?>" placeholder="<?php echo esc_attr( FST_Letters::reply_address() ); ?>">
+                    <p class="description"><?php printf( esc_html__( 'Both e-mails ask the customer to reply if the envelope does not arrive. Replies go to this address. Right now: %s. Type another address here if you do not read that one.', 'fishotel-shiptracker' ), '<strong>' . esc_html( FST_Letters::reply_address() ) . '</strong>' ); ?></p></td>
+            </tr>
             <?php
             $email_rows = array(
-                'in_transit'       => __( 'Mailed ("on its way")', 'fishotel-shiptracker' ),
-                'out_for_delivery' => __( 'At local post office', 'fishotel-shiptracker' ),
-                'likely_delivered' => __( 'Likely delivered ("should be in your mailbox")', 'fishotel-shiptracker' ),
+                'in_transit'       => array( __( '1. Mailed ("we\'ve mailed your …")', 'fishotel-shiptracker' ), __( 'Goes when you click Mark mailed (or at the first USPS scan if you never clicked it).', 'fishotel-shiptracker' ) ),
+                'out_for_delivery' => array( __( '2. At the local post office (the last e-mail)', 'fishotel-shiptracker' ), __( 'Goes once per letter, the first time USPS scans it at the customer\'s own post office. Needs USPS scans.', 'fishotel-shiptracker' ) ),
+                'likely_delivered' => array( __( 'Extra: "should be in your mailbox"', 'fishotel-shiptracker' ), __( 'Off unless you tick it. It would be a third e-mail, a day after the last one. If you switch it on, change the wording of e-mail 2 so it no longer says it is the last update.', 'fishotel-shiptracker' ) ),
             );
-            foreach ( $email_rows as $key => $label ) :
+            foreach ( $email_rows as $key => $row ) :
                 $tpl = isset( $templates[ $key ] ) ? $templates[ $key ] : array();
                 ?>
                 <tr>
-                    <th scope="row"><?php echo esc_html( $label ); ?></th>
+                    <th scope="row"><?php echo esc_html( $row[0] ); ?></th>
                     <td>
                         <label><input type="checkbox" name="fst_letter[email_<?php echo esc_attr( $key ); ?>]" value="yes" <?php checked( $s[ 'email_' . $key ], 'yes' ); ?>> <?php esc_html_e( 'Email the customer', 'fishotel-shiptracker' ); ?></label>
+                        <span class="description">&nbsp;<?php echo esc_html( $row[1] ); ?></span>
                         <p><input type="text" class="large-text" name="fst_letter_email_templates[<?php echo esc_attr( $key ); ?>][subject]" value="<?php echo esc_attr( $tpl['subject'] ?? '' ); ?>" placeholder="<?php echo esc_attr( $defaults[ $key ]['subject'] ); ?>"></p>
-                        <textarea class="large-text" rows="5" name="fst_letter_email_templates[<?php echo esc_attr( $key ); ?>][body]" placeholder="<?php echo esc_attr( $defaults[ $key ]['body'] ); ?>"><?php echo esc_textarea( $tpl['body'] ?? '' ); ?></textarea>
+                        <textarea class="large-text" rows="9" name="fst_letter_email_templates[<?php echo esc_attr( $key ); ?>][body]" placeholder="<?php echo esc_attr( $defaults[ $key ]['body'] ); ?>"><?php echo esc_textarea( $tpl['body'] ?? '' ); ?></textarea>
                     </td>
                 </tr>
             <?php endforeach; ?>
@@ -944,12 +979,14 @@ class FST_Letters_Admin {
             'label_custom_height'    => (string) max( 2, min( 12, (float) ( $in['label_custom_height'] ?? 4 ) ) ),
             'printer_dpi'            => in_array( $dpi, array( 203, 300, 600 ), true ) ? $dpi : 203,
             'likely_delivered_hours' => max( 1, (int) ( $in['likely_delivered_hours'] ?? 24 ) ),
+            'delivered_no_scan_days' => self::clean_no_scan_delivered_days( $in['delivered_no_scan_days'] ?? '' ),
             'no_scan_days'           => max( 1, (int) ( $in['no_scan_days'] ?? 5 ) ),
             'stale_days'             => max( 1, (int) ( $in['stale_days'] ?? 14 ) ),
             'email_in_transit'       => ! empty( $in['email_in_transit'] ) ? 'yes' : 'no',
             'email_out_for_delivery' => ! empty( $in['email_out_for_delivery'] ) ? 'yes' : 'no',
             'email_likely_delivered' => ! empty( $in['email_likely_delivered'] ) ? 'yes' : 'no',
             'email_admin_flags'      => ! empty( $in['email_admin_flags'] ) ? 'yes' : 'no',
+            'reply_to'               => self::clean_reply_to( $in['reply_to'] ?? '' ),
             'opcode_map'             => sanitize_textarea_field( $in['opcode_map'] ?? '' ),
         );
         if ( '' === $new['barcode_id'] ) {
@@ -980,6 +1017,33 @@ class FST_Letters_Admin {
         if ( $old['mid'] !== $new['mid'] && '' !== $old['mid'] ) {
             FST_Letters::log( sprintf( 'MID changed from %s to %s', $old['mid'], $new['mid'] ), 'notice' );
         }
+    }
+
+    /**
+     * The "count it as delivered N days after Mark mailed" box as saved:
+     * whole days between the two bounds; anything that is not a number
+     * (or below 1) falls back to the default (pure).
+     *
+     * @param mixed $typed
+     * @return int
+     */
+    public static function clean_no_scan_delivered_days( $typed ) {
+        if ( ! is_numeric( $typed ) || (int) $typed < 1 ) {
+            return FST_Letters::NO_SCAN_DELIVERED_DAYS;
+        }
+        return max( FST_Letters::NO_SCAN_DELIVERED_MIN, min( FST_Letters::NO_SCAN_DELIVERED_MAX, (int) $typed ) );
+    }
+
+    /**
+     * The "Replies go to" box as saved: an e-mail address, or '' (use the
+     * shop's usual address).
+     *
+     * @param mixed $typed
+     * @return string
+     */
+    public static function clean_reply_to( $typed ) {
+        $typed = trim( (string) $typed );
+        return ( '' !== $typed && is_email( $typed ) ) ? sanitize_email( $typed ) : '';
     }
 
     /**

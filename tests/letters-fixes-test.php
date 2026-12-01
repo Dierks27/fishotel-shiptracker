@@ -47,6 +47,9 @@ function __( $t, $d = 'default' ) { return $t; }
 function absint( $n ) { return abs( (int) $n ); }
 function esc_html( $s ) { return htmlspecialchars( (string) $s, ENT_QUOTES, 'UTF-8' ); }
 function wp_strip_all_tags( $s ) { return trim( strip_tags( (string) $s ) ); }
+function get_bloginfo( $what = '' ) { return 'Invented Reef Shop'; }
+function home_url() { return 'https://shop.example'; }
+function is_email( $s ) { return (bool) preg_match( '/^[^@\s]+@[^@\s]+\.[a-z]+$/i', (string) $s ); }
 function date_i18n( $f, $t ) { return gmdate( 'Y-m-d', $t ); }
 function apply_filters( $hook, $value ) { return $value; }
 function add_action() { return true; }
@@ -65,7 +68,7 @@ function wp_remote_retrieve_body( $r ) { return $r['body']; }
 
 /** FST_Email stand-in: the letter e-mail only needs these two. */
 class FST_Email {
-    public static function wrap( $html, $status ) { return '<html>' . $html . '</html>'; }
+    public static function wrap( $html, $status, $fluid = false ) { return '<html>' . $html . '</html>'; }
     public static function render_events( $shipment_id ) { return '<ul class="events"></ul>'; }
 }
 
@@ -283,10 +286,13 @@ fst_assert( 1 === count( $GLOBALS['fst_mail'] ) && 'robin.example@example.com' =
 fst_assert( 0 === count( preg_grep( '/@/', $GLOBALS['fst_test_log'] ) ), 'the log names the order, not the e-mail address' );
 fst_assert( 1 === count( preg_grep( '/order 9001/', $GLOBALS['fst_test_log'] ) ), '… and says which order' );
 fst_assert( false === strpos( $mail['body'], '<b>Robin</b>' ) && false !== strpos( $mail['body'], '&lt;b&gt;Robin&lt;/b&gt; &amp; Co' ), "the customer's name is escaped in the e-mail body" );
-// The "mailed" e-mail has no progress bar since the 30 Nov review; the "should be in your mailbox" one does.
+// The default e-mails have no progress bar; an owner's own text may still use one.
+$GLOBALS['fst_test_options']['fst_letter_email_templates'] = array( 'likely_delivered' => array( 'subject' => 'Your {letter_contents}', 'body' => 'Hi {customer_name}, {tracking_progress}' ) );
 FST_Letters::send_customer_email( $shipment, new FST_Test_Letter_Order(), 'likely_delivered', $letter );
 $mail = end( $GLOBALS['fst_mail'] );
 fst_assert( false !== strpos( $mail['body'], '<table role="presentation"' ), 'the progress bar is still real HTML' );
+fst_assert( false !== strpos( $mail['body'], '&lt;b&gt;Robin&lt;/b&gt; &amp; Co' ), '… and the name beside it is still escaped' );
+unset( $GLOBALS['fst_test_options']['fst_letter_email_templates'] );
 
 $erasers = isset( $GLOBALS['fst_filters']['wp_privacy_personal_data_erasers'] ) ? $GLOBALS['fst_filters']['wp_privacy_personal_data_erasers'] : array();
 new FST_Letters();

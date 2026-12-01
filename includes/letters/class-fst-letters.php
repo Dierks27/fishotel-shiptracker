@@ -22,8 +22,17 @@
  * (every line covered and Processing → Shipped, never Completed; else a
  * note) — record_print() / apply_print_status(). A letter counts as
  * delivered 24 hours after its final local scan (no USPS "delivered" scan
- * exists for a stamped letter) and then the existing Auto-Complete rule
- * runs from cron — count_delivered() / FST_Tracker::maybe_complete_for_letter().
+ * exists for a stamped letter), or 10 days after it was mailed when it never
+ * gets one, and then the existing Auto-Complete rule runs from cron —
+ * count_delivered() / FST_Tracker::maybe_complete_for_letter().
+ *
+ * The customer hears about a letter twice, no more: "we mailed it" at Mark
+ * mailed and "your local post office has it" at the first final local scan
+ * (send_mailed_email() / send_local_email()). Both name and show the
+ * products in the envelope (letter_items()). While the letter flow itself
+ * moves an order whose every shipment is a letter (Shipped at print,
+ * Completed when the letter counts as delivered), WooCommerce's "Completed
+ * order" e-mail is held back for that change only — quietly().
  *
  * @package FisHotel_ShipTracker
  */
@@ -48,7 +57,7 @@ class FST_Letters {
     const ACTIVE_STATUSES = array( 'label_created', 'in_transit', 'out_for_delivery' );
 
     /** Letter e-mail shortcodes whose values are HTML this plugin builds (not escaped). */
-    const HTML_SHORTCODES = array( '{tracking_progress}', '{tracking_timeline}', '{tracking_events}', '{order_summary}', '{track_button}' );
+    const HTML_SHORTCODES = array( '{tracking_progress}', '{tracking_timeline}', '{tracking_events}', '{order_summary}', '{track_button}', '{letter_items}' );
 
     /** Letter statuses that count as "delivery-ish" for the 14-day check. */
     const DELIVERYISH_STATUSES = array( 'out_for_delivery', 'likely_delivered' );
@@ -65,11 +74,30 @@ class FST_Letters {
     /**
      * A mailed letter that never gets a scan at the customer's post office
      * (USPS scans off, or the letter was sorted by hand) counts as
-     * delivered this many days after it was mailed. Without it a fish +
-     * sticker order whose letter is never scanned would stay Shipped for
-     * ever (review, 30 Nov 2026).
+     * delivered this many days after it was mailed, unless the Letters
+     * setting says otherwise (no_scan_delivered_days()). The owner, 1 Dec
+     * 2026: "let's go like 10 because I have had things go round in
+     * circles for a while at USPS".
      */
-    const NO_SCAN_DELIVERED_DAYS = 7;
+    const NO_SCAN_DELIVERED_DAYS = 10;
+
+    /** The owner may set the days above between these. */
+    const NO_SCAN_DELIVERED_MIN = 3;
+    const NO_SCAN_DELIVERED_MAX = 60;
+
+    /**
+     * The "your local post office has it" e-mail is only true for a short
+     * while: a final local scan first seen this many hours late (scans
+     * were off, the login was broken) sends nothing.
+     */
+    const LOCAL_EMAIL_MAX_AGE_HOURS = 72;
+
+    /**
+     * WooCommerce e-mails held back while the letter flow itself changes
+     * the status of an order whose every shipment is a letter (filter
+     * `fst_letter_quiet_emails`).
+     */
+    const QUIET_EMAILS = array( 'customer_completed_order' );
 
     /** What the owner reads when USPS could not check an address (the reason is in the log). */
     const ADDRESS_NOT_CHECKED = 'USPS could not check this address. You can still mail it: just make sure the address on the label looks right.';
@@ -90,6 +118,13 @@ class FST_Letters {
 
         // Tools > Erase Personal Data: blank the address kept on each letter.
         add_filter( 'wp_privacy_personal_data_erasers', array( __CLASS__, 'register_eraser' ) );
+
+        // The plain-text part of a letter e-mail (set only while one is being sent).
+        add_action( 'phpmailer_init', array( __CLASS__, 'set_alt_body' ), 20 );
+
+        // Two e-mails, no more: WooCommerce's "Completed order" e-mail is
+        // held back while the letter flow completes a letter-only order.
+        add_filter( 'woocommerce_email_enabled_customer_completed_order', array( __CLASS__, 'hold_back_email' ), PHP_INT_MAX, 2 );
     }
 
     /**
@@ -131,12 +166,16 @@ class FST_Letters {
             'label_custom_height'    => '4',
             'printer_dpi'            => 203,
             'likely_delivered_hours' => 24,
+            'delivered_no_scan_days' => self::NO_SCAN_DELIVERED_DAYS,
             'no_scan_days'           => 5,
             'stale_days'             => 14,
+            // The customer's two e-mails: "we mailed it" and "your local
+            // post office has it". The third, a day later, is off.
             'email_in_transit'       => 'yes',
-            'email_out_for_delivery' => 'no',
-            'email_likely_delivered' => 'yes',
+            'email_out_for_delivery' => 'yes',
+            'email_likely_delivered' => 'no',
             'email_admin_flags'      => 'yes',
+            'reply_to'               => '',
             'opcode_map'             => '',
         );
 
@@ -752,8 +791,18 @@ class FST_Letters {
             return new WP_Error( 'fst_letter_mailed', 'This letter is already marked mailed.' );
         }
 
-        $when = $when ? $when : current_time( 'mysql' );
-        self::update( $letter->id, array( 'mailed_at' => $when ) );
+        // One conditional UPDATE, so a double click (two requests at once)
+        // cannot both mark it mailed and both e-mail the customer.
+        global $wpdb;
+        $when    = $when ? $when : current_time( 'mysql' );
+        $claimed = $wpdb->update(
+            self::table(),
+            array( 'mailed_at' => $when, 'updated_at' => current_time( 'mysql' ) ),
+            array( 'id' => (int) $letter->id, 'mailed_at' => null )
+        );
+        if ( 1 !== (int) $claimed ) {
+            return new WP_Error( 'fst_letter_mailed', 'This letter is already marked mailed.' );
+        }
 
         $shipment = FST_Shipment::get( $letter->shipment_id );
         if ( ! $shipment ) {
@@ -892,8 +941,10 @@ class FST_Letters {
      * add-tracking uses for a box (FST_Order::is_order_fully_shipped()):
      *   - Processing and every line covered by a shipment (boxes + letters)
      *     → Shipped (never Completed), with a note;
-     *   - Processing and a line not covered (e.g. medication the supplier
-     *     ships itself) → left alone, with a short note;
+     *   - Processing and a line not covered (medication the supplier ships
+     *     itself, before its tracking number is added) → left alone, with a
+     *     note that the order goes Shipped when the rest has a tracking
+     *     number (FST_Order::add_tracking() does that);
      *   - any other status → left alone (as add-tracking does).
      *
      * @param WC_Order $order
@@ -908,13 +959,15 @@ class FST_Letters {
         }
 
         if ( self::order_fully_covered( $order ) ) {
-            $order->set_status( 'shipped', sprintf( 'ShipTracker: the %s label was printed, and every item on the order now has a shipment.', $what ) );
-            $order->save();
+            self::quietly( $order, static function () use ( $order, $what ) {
+                $order->set_status( 'shipped', sprintf( 'ShipTracker: the %s label was printed, and every item on the order now has a shipment.', $what ) );
+                $order->save();
+            } );
             self::log( sprintf( 'Order %d marked Shipped at the first print of letter %d.', $order->get_id(), (int) $letter->id ) );
             return 'shipped';
         }
 
-        $order->add_order_note( sprintf( 'ShipTracker: the %s label was printed. Other items on this order are not marked shipped yet, so the order status was left as it is.', $what ), false );
+        $order->add_order_note( sprintf( 'ShipTracker: the %s label was printed. The order will be marked Shipped when the rest of the order has a tracking number.', $what ), false );
         return 'partial';
     }
 
@@ -1001,10 +1054,22 @@ class FST_Letters {
             FST_Carrier::get_status_label( $new_status )
         ), false );
 
-        $s   = self::get_settings();
-        $key = 'email_' . $new_status;
-        if ( isset( $s[ $key ] ) && 'yes' === $s[ $key ] ) {
-            // Never email twice for the same status on the same letter.
+        // The customer's two e-mails, each once per letter:
+        //   (a) "we mailed it" when the letter becomes In transit (Mark
+        //       mailed, or the first scan of a letter never marked mailed);
+        //   (b) "your local post office has it" the first time the letter
+        //       has a final local scan — whatever status change shows it.
+        $sent_now = false;
+        if ( $letter && 'in_transit' === $new_status ) {
+            $sent_now = self::send_mailed_email( $shipment, $order, $letter );
+        }
+        if ( $letter && in_array( $new_status, self::DELIVERYISH_STATUSES, true ) ) {
+            $sent_now = self::send_local_email( $shipment, $order, $letter ) || $sent_now;
+        }
+
+        // The optional third e-mail ("should be in your mailbox", off by
+        // default): a day after (b), never in the same moment as it.
+        if ( 'likely_delivered' === $new_status && ! $sent_now && 'yes' === self::setting( 'email_likely_delivered' ) ) {
             $sent_key = '_fst_letter_emailed_' . $shipment->id . '_' . $new_status;
             if ( ! $order->get_meta( $sent_key ) ) {
                 $send = apply_filters( 'fst_send_customer_email', true, $shipment, $order, $new_status );
@@ -1019,6 +1084,76 @@ class FST_Letters {
     }
 
     /**
+     * Take one of a letter's "this e-mail went" columns, once: a single
+     * conditional UPDATE, so two cron runs at the same moment cannot both
+     * send. True only for the call that took it.
+     *
+     * @param int    $letter_id
+     * @param string $column    mailed_emailed_at | local_emailed_at
+     * @return bool
+     */
+    private static function claim_email( $letter_id, $column ) {
+        global $wpdb;
+        if ( ! in_array( $column, array( 'mailed_emailed_at', 'local_emailed_at' ), true ) ) {
+            return false;
+        }
+        $now = current_time( 'mysql' );
+        return 1 === (int) $wpdb->update(
+            self::table(),
+            array( $column => $now, 'updated_at' => $now ),
+            array( 'id' => (int) $letter_id, $column => null )
+        );
+    }
+
+    /**
+     * (a) "We've mailed your …": once per letter, when it is mailed.
+     *
+     * @return bool Sent now.
+     */
+    private static function send_mailed_email( $shipment, $order, $letter ) {
+        if ( 'yes' !== self::setting( 'email_in_transit' ) || ! empty( $letter->mailed_emailed_at ) ) {
+            return false;
+        }
+        if ( ! apply_filters( 'fst_send_customer_email', true, $shipment, $order, 'in_transit' ) ) {
+            return false;
+        }
+        if ( ! self::claim_email( $letter->id, 'mailed_emailed_at' ) ) {
+            return false;
+        }
+        return self::send_customer_email( $shipment, $order, 'in_transit', $letter );
+    }
+
+    /**
+     * (b) "Your local post office has your …": once per letter, the first
+     * time it has a final local scan (final_scan_at, kept by
+     * record_scans()). Never without such a scan — a letter that is only
+     * counted as delivered after 10 days sends nothing — and not for a
+     * scan first seen days late.
+     *
+     * @return bool Sent now.
+     */
+    private static function send_local_email( $shipment, $order, $letter ) {
+        if ( 'yes' !== self::setting( 'email_out_for_delivery' ) || ! empty( $letter->local_emailed_at ) ) {
+            return false;
+        }
+        $scan = self::to_time( isset( $letter->final_scan_at ) ? $letter->final_scan_at : '' );
+        if ( ! $scan ) {
+            return false;
+        }
+        if ( ! apply_filters( 'fst_send_customer_email', true, $shipment, $order, 'out_for_delivery' ) ) {
+            return false;
+        }
+        if ( ! self::claim_email( $letter->id, 'local_emailed_at' ) ) {
+            return false;
+        }
+        if ( self::to_time( current_time( 'mysql' ) ) - $scan > self::LOCAL_EMAIL_MAX_AGE_HOURS * HOUR_IN_SECONDS ) {
+            self::log( sprintf( 'Letter %d (order %d): its final local scan of %s was first seen more than %d hours late, so the "local post office" e-mail was not sent.', (int) $letter->id, (int) $letter->order_id, $letter->final_scan_at, self::LOCAL_EMAIL_MAX_AGE_HOURS ), 'notice' );
+            return false;
+        }
+        return self::send_customer_email( $shipment, $order, 'out_for_delivery', $letter );
+    }
+
+    /**
      * Default letter email copy. Package wording ("package", "carrier",
      * "delivered") doesn't fit a stamped letter, so letters get their own.
      *
@@ -1026,17 +1161,22 @@ class FST_Letters {
      */
     public static function default_templates() {
         return array(
+            // (a) At Mark mailed. True with USPS scans on or off: at most
+            // one more e-mail follows.
             'in_transit' => array(
-                'subject' => 'Your {letter_contents} is on its way!',
-                'body'    => "Hi {customer_name},\n\nYour {letter_contents} for order #{order_number} is in the mail! It's traveling by regular First-Class letter mail, which usually takes 2–5 business days.\n\nLetters don't get step-by-step tracking like packages, so this may be the only update you get from us about it. If it hasn't turned up in a week or so, just reply to this email.",
+                'subject' => "We've mailed your {letter_items_short}",
+                'body'    => "Hi {customer_name},\n\nWe've mailed your {letter_item_names} from order #{order_number}.\n\n{letter_items}\n\nThe envelope is traveling by regular First-Class letter mail, which usually takes 2–5 business days.\n\nLetters aren't tracked step by step the way packages are, so you'll get one more update from us at most. If the envelope hasn't arrived after two weeks, please let us know by replying to this email.",
             ),
+            // (b) At the first final local scan. The last e-mail: it must
+            // not say the order is "complete" (that happens quietly later).
             'out_for_delivery' => array(
-                'subject' => 'Your {letter_contents} has reached your local post office',
-                'body'    => "Hi {customer_name},\n\nGood news: your {letter_contents} for order #{order_number} has been sorted for your mail carrier's route. It should show up in your mailbox within a day or two.\n\n{tracking_progress}",
+                'subject' => 'Your local post office has your {letter_items_short}',
+                'body'    => "Hi {customer_name},\n\nGood news: your local post office now has your {letter_item_names} from order #{order_number}. Look for the envelope in your mailbox within the next few days.\n\n{letter_items}\n\nRegular First-Class letters don't get a final \"delivered\" scan, so this is the last update we'll send about it.\n\nIf the envelope hasn't arrived within 3 days, please let us know by replying to this email.",
             ),
+            // Optional third e-mail, off by default.
             'likely_delivered' => array(
-                'subject' => 'Your {letter_contents} should be in your mailbox',
-                'body'    => "Hi {customer_name},\n\nYour {letter_contents} for order #{order_number} was sorted for your carrier's route and hasn't been scanned since, so it should be in your mailbox now. (Letters don't get a delivery scan, so we can't confirm it 100%.)\n\n{tracking_progress}\n\nIf it hasn't turned up in a few days, just reply to this email and we'll sort it out.",
+                'subject' => 'Your {letter_items_short} should be in your mailbox',
+                'body'    => "Hi {customer_name},\n\nYour {letter_item_names} from order #{order_number} reached your local post office a day ago and hasn't been scanned since, so the envelope should be in your mailbox now. (Letters don't get a delivery scan, so we can't confirm it for certain.)\n\n{letter_items}\n\nIf it hasn't turned up in a few days, please let us know by replying to this email.",
             ),
         );
     }
@@ -1056,7 +1196,8 @@ class FST_Letters {
     }
 
     /**
-     * Build + send the letter email to the customer.
+     * Build + send the letter email to the customer: HTML with a
+     * plain-text part, and a Reply-To that reaches the shop.
      *
      * @return bool Sent.
      */
@@ -1066,44 +1207,136 @@ class FST_Letters {
             return false;
         }
 
-        $rendered = self::render_email( $status, self::build_replacements( $shipment, $order, $letter, $status ) );
+        $values   = self::build_replacements( $shipment, $order, $letter, $status );
+        $items    = self::letter_items( $shipment, $order );
+        $rendered = self::render_email( $status, $values, array( '{letter_items}' => self::render_items_text( $items ) ) );
         if ( ! $rendered ) {
             return false;
         }
 
-        $sent = wp_mail( $to, $rendered['subject'], $rendered['html_body'], array( 'Content-Type: text/html; charset=UTF-8' ) );
+        self::$alt_body = $rendered['text_body'];
+        $sent           = wp_mail( $to, $rendered['subject'], $rendered['html_body'], self::email_headers() );
+        self::$alt_body = '';
+
         // The order id only: the customer's e-mail address stays out of the log.
         self::log( sprintf( 'Letter email (%s) for order %d: %s', $status, $order->get_id(), $sent ? 'sent' : 'FAILED' ), $sent ? 'info' : 'error' );
-        return $sent;
+        return (bool) $sent;
+    }
+
+    /** The plain-text part of the letter e-mail being sent right now ('' = none). */
+    public static $alt_body = '';
+
+    /**
+     * phpmailer_init: give the letter e-mail being sent its plain-text
+     * part. Does nothing for any other mail.
+     *
+     * @param object $phpmailer
+     */
+    public static function set_alt_body( $phpmailer ) {
+        if ( '' !== self::$alt_body && is_object( $phpmailer ) ) {
+            $phpmailer->AltBody = self::$alt_body;
+        }
+    }
+
+    /**
+     * Headers of a letter e-mail. Both e-mails ask the customer to reply
+     * if the envelope does not come, so a reply must reach the shop.
+     *
+     * @return string[]
+     */
+    public static function email_headers() {
+        $headers = array( 'Content-Type: text/html; charset=UTF-8' );
+        $reply   = self::reply_address();
+        if ( '' !== $reply ) {
+            $name      = trim( preg_replace( '/[\r\n<>",]+/', ' ', wp_strip_all_tags( html_entity_decode( (string) get_bloginfo( 'name' ), ENT_QUOTES, 'UTF-8' ) ) ) );
+            $headers[] = '' !== $name ? sprintf( 'Reply-To: %s <%s>', $name, $reply ) : 'Reply-To: ' . $reply;
+        }
+        return $headers;
+    }
+
+    /**
+     * Where a reply to a letter e-mail goes: the Letters setting, else the
+     * address the shop's Contact page writes to (FisHotel theme), else the
+     * "From" address of WooCommerce's own e-mails, else the site admin's.
+     * Filter `fst_letter_reply_to`.
+     *
+     * @return string An e-mail address, or ''.
+     */
+    public static function reply_address() {
+        $candidates = array( (string) self::setting( 'reply_to' ) );
+        if ( class_exists( 'FisHotel_Admin_Settings' ) && is_callable( array( 'FisHotel_Admin_Settings', 'get' ) ) ) {
+            $candidates[] = (string) FisHotel_Admin_Settings::get( 'contacts_email' );
+        }
+        $candidates[] = (string) get_option( 'woocommerce_email_from_address', '' );
+        $candidates[] = (string) get_option( 'admin_email', '' );
+
+        $address = '';
+        foreach ( $candidates as $candidate ) {
+            $candidate = trim( $candidate );
+            if ( '' !== $candidate && is_email( $candidate ) ) {
+                $address = $candidate;
+                break;
+            }
+        }
+        $filtered = (string) apply_filters( 'fst_letter_reply_to', $address );
+        return ( '' !== $filtered && is_email( $filtered ) ) ? $filtered : $address;
     }
 
     /**
      * Render a letter email.
      *
-     * @return array|null { subject, html_body }
+     * @param string $status
+     * @param array  $replacements Shortcode => value (build_replacements()).
+     * @param array  $text_values  Shortcode => plain text, for the HTML
+     *                             shortcodes that have a plain-text form.
+     * @return array|null { subject, html_body, text_body }
      */
-    public static function render_email( $status, array $replacements ) {
+    public static function render_email( $status, array $replacements, array $text_values = array() ) {
         $tpl = self::get_template( $status );
         if ( ! $tpl ) {
             return null;
         }
 
-        // The subject is plain text. In the HTML body every value is
-        // escaped (a customer's name is typed by the customer) except the
-        // ones this plugin builds as HTML itself.
+        // The subject and the plain-text part are plain text. In the HTML
+        // body every value is escaped (a customer's name is typed by the
+        // customer, a product name may hold & or ') except the ones this
+        // plugin builds as HTML itself.
+        $plain = static function ( $value ) {
+            return html_entity_decode( wp_strip_all_tags( (string) $value ), ENT_QUOTES, 'UTF-8' );
+        };
         $subject_values = array();
         $body_values    = array();
+        $text_body_vals = array();
         foreach ( $replacements as $key => $value ) {
-            $subject_values[ $key ] = wp_strip_all_tags( (string) $value );
-            $body_values[ $key ]    = in_array( $key, self::HTML_SHORTCODES, true ) ? (string) $value : esc_html( (string) $value );
+            $is_html                = in_array( $key, self::HTML_SHORTCODES, true );
+            $subject_values[ $key ] = $plain( $value );
+            $body_values[ $key ]    = $is_html ? (string) $value : esc_html( (string) $value );
+            $text_body_vals[ $key ] = $is_html ? ( isset( $text_values[ $key ] ) ? (string) $text_values[ $key ] : '' ) : $plain( $value );
         }
 
         $subject = str_replace( array_keys( $subject_values ), array_values( $subject_values ), $tpl['subject'] );
         $body    = str_replace( array_keys( $body_values ), array_values( $body_values ), $tpl['body'] );
 
+        // Plain text: the same words, the list as lines, no tags; blank
+        // lines left by an empty shortcode are closed up.
+        $text = str_replace( array_keys( $text_body_vals ), array_values( $text_body_vals ), $tpl['body'] );
+        $text = html_entity_decode( wp_strip_all_tags( preg_replace( '#<br\s*/?>#i', "\n", str_replace( "\r", '', $text ) ) ), ENT_QUOTES, 'UTF-8' );
+        $text = trim( preg_replace( "/\n{3,}/", "\n\n", preg_replace( "/[ \t]+\n/", "\n", $text ) ) );
+        $shop = $plain( html_entity_decode( (string) get_bloginfo( 'name' ), ENT_QUOTES, 'UTF-8' ) );
+        if ( '' !== $shop ) {
+            $text .= "\n\n" . $shop . "\n" . home_url();
+        }
+
+        // A list or bar this plugin builds is a block of its own: the line
+        // breaks around it would only add empty lines above and below.
+        $html = nl2br( $body );
+        $html = preg_replace( '#(?:\s*<br\s*/?>\s*)+(<table role="presentation")#i', '$1', $html );
+        $html = preg_replace( '#(</table>)(?:\s*<br\s*/?>\s*)+#i', '$1', $html );
+
         return array(
             'subject'   => $subject,
-            'html_body' => FST_Email::wrap( nl2br( $body ), $status ),
+            'html_body' => FST_Email::wrap( $html, $status, true ),
+            'text_body' => $text,
         );
     }
 
@@ -1113,25 +1346,306 @@ class FST_Letters {
     public static function build_replacements( $shipment, $order, $letter = null, $status = '' ) {
         $status   = $status ? $status : $shipment->status;
         $contents = $letter ? $letter->contents : self::default_contents( $order );
+        $items    = self::letter_items( $shipment, $order );
+        $first    = trim( (string) $order->get_billing_first_name() );
 
         return array(
-            '{customer_name}'     => $order->get_billing_first_name(),
-            '{order_number}'      => $order->get_order_number(),
-            '{letter_contents}'   => $contents,
-            '{tracking_number}'   => $shipment->tracking_number,
-            '{carrier}'           => 'USPS',
-            '{status}'            => FST_Carrier::get_status_label( $status ),
-            '{status_detail}'     => $shipment->status_detail,
-            '{ship_date}'         => $shipment->ship_date ? date_i18n( get_option( 'date_format' ), strtotime( $shipment->ship_date ) ) : '',
-            '{tracking_progress}' => self::render_progress_bar( $status ),
-            '{tracking_timeline}' => self::render_progress_bar( $status ),
-            '{tracking_events}'   => FST_Email::render_events( $shipment->id ),
-            '{order_summary}'     => '',
-            '{track_button}'      => '',
-            '{est_delivery}'      => '',
-            '{tracking_url}'      => '',
+            // "Hi there," for a customer who gave no first name.
+            '{customer_name}'      => '' !== $first ? $first : 'there',
+            '{order_number}'       => $order->get_order_number(),
+            '{letter_contents}'    => $contents,
+            '{letter_item_names}'  => self::item_names_phrase( $items, $contents ),
+            '{letter_items_short}' => self::item_short_phrase( $items, $contents ),
+            '{letter_items}'       => self::render_items_html( $items ),
+            '{tracking_number}'    => $shipment->tracking_number,
+            '{carrier}'            => 'USPS',
+            '{status}'             => FST_Carrier::get_status_label( $status, self::CARRIER ),
+            '{status_detail}'      => $shipment->status_detail,
+            '{ship_date}'          => $shipment->ship_date ? date_i18n( get_option( 'date_format' ), strtotime( $shipment->ship_date ) ) : '',
+            '{tracking_progress}'  => self::render_progress_bar( $status ),
+            '{tracking_timeline}'  => self::render_progress_bar( $status ),
+            '{tracking_events}'    => FST_Email::render_events( $shipment->id ),
+            '{order_summary}'      => '',
+            '{track_button}'       => '',
+            '{est_delivery}'       => '',
+            '{tracking_url}'       => '',
             '{carrier_tracking_url}' => '',
         );
+    }
+
+    /* ------------------------------------------------------------------
+     * What is in the envelope (the words and the list in the e-mails)
+     * ---------------------------------------------------------------- */
+
+    /**
+     * The products in a letter's envelope: the order lines its shipment
+     * row lists (the sticker lines it covers — never the other items of
+     * the order), one entry per product name, quantities added up.
+     *
+     * @param object   $shipment The letter's shipment row.
+     * @param WC_Order $order
+     * @return array[] { name (plain text), qty (int), image (URL or '') }
+     */
+    public static function letter_items( $shipment, $order ) {
+        $ids = array();
+        if ( $shipment && ! empty( $shipment->line_item_ids ) ) {
+            $decoded = json_decode( (string) $shipment->line_item_ids, true );
+            $ids     = is_array( $decoded ) ? array_map( 'absint', $decoded ) : array();
+        }
+        if ( ! $ids || ! $order ) {
+            return array();
+        }
+
+        $out = array();
+        foreach ( (array) $order->get_items() as $item_id => $item ) {
+            if ( ! is_object( $item ) || ! in_array( (int) $item_id, $ids, true ) ) {
+                continue;
+            }
+            $name = trim( html_entity_decode( wp_strip_all_tags( (string) $item->get_name() ), ENT_QUOTES, 'UTF-8' ) );
+            if ( '' === $name ) {
+                continue;
+            }
+            $qty = max( 1, (int) $item->get_quantity() );
+            if ( isset( $out[ $name ] ) ) {
+                $out[ $name ]['qty'] += $qty;
+                continue;
+            }
+            $out[ $name ] = array( 'name' => $name, 'qty' => $qty, 'image' => self::item_image_url( $item ) );
+        }
+        return array_values( $out );
+    }
+
+    /**
+     * The product picture of an order line, '' when the product has none,
+     * its picture was removed, or the product itself was deleted.
+     */
+    private static function item_image_url( $item ) {
+        $product = method_exists( $item, 'get_product' ) ? $item->get_product() : null;
+        if ( ! is_object( $product ) || ! method_exists( $product, 'get_image_id' ) ) {
+            return '';
+        }
+        $image_id = (int) $product->get_image_id();
+        if ( $image_id < 1 || ! function_exists( 'wp_get_attachment_image_url' ) ) {
+            return '';
+        }
+        $url = wp_get_attachment_image_url( $image_id, 'thumbnail' );
+        return is_string( $url ) ? $url : '';
+    }
+
+    /**
+     * A name no longer than $max characters, cut at a word with "…".
+     */
+    private static function shorten_name( $name, $max ) {
+        $name = trim( preg_replace( '/\s+/u', ' ', (string) $name ) );
+        $len  = function_exists( 'mb_strlen' ) ? mb_strlen( $name ) : strlen( $name );
+        if ( $len <= $max ) {
+            return $name;
+        }
+        $cut   = function_exists( 'mb_substr' ) ? mb_substr( $name, 0, $max - 1 ) : substr( $name, 0, $max - 1 );
+        $space = function_exists( 'mb_strrpos' ) ? mb_strrpos( $cut, ' ' ) : strrpos( $cut, ' ' );
+        if ( false !== $space && $space > ( $max / 2 ) ) {
+            $cut = function_exists( 'mb_substr' ) ? mb_substr( $cut, 0, $space ) : substr( $cut, 0, $space );
+        }
+        return rtrim( $cut, ' ,.;:-&' ) . '…';
+    }
+
+    /**
+     * "stickers" for a sticker letter, "items" for anything else.
+     */
+    private static function items_noun( $contents ) {
+        return in_array( strtolower( trim( (string) $contents ) ), array( 'sticker', 'stickers' ), true ) ? 'stickers' : 'items';
+    }
+
+    /**
+     * What is in the envelope, as words that follow "your" (pure):
+     *   one product, one of it      Blue Tang Sticker
+     *   several of one product      3 stickers (3 × Blue Tang Sticker)
+     *   different products          2 stickers (Blue Tang Sticker, Clownfish Sticker)
+     *   more than three products    5 stickers (A, B, C and 2 more)
+     *   no product lines            the letter's own word (sticker / stickers / letter)
+     * A very long name is cut short.
+     *
+     * @param array[] $items    letter_items().
+     * @param string  $contents The letter's contents word.
+     * @return string Plain text.
+     */
+    public static function item_names_phrase( array $items, $contents ) {
+        $contents = trim( (string) $contents );
+        if ( ! $items ) {
+            return '' !== $contents ? $contents : 'letter';
+        }
+        $total = 0;
+        foreach ( $items as $item ) {
+            $total += max( 1, (int) $item['qty'] );
+        }
+        if ( 1 === count( $items ) && 1 === $total ) {
+            return self::shorten_name( $items[0]['name'], 70 );
+        }
+
+        $parts = array();
+        foreach ( array_slice( $items, 0, 3 ) as $item ) {
+            $qty     = max( 1, (int) $item['qty'] );
+            $parts[] = ( $qty > 1 ? $qty . ' × ' : '' ) . self::shorten_name( $item['name'], 45 );
+        }
+        $list = implode( ', ', $parts );
+        if ( count( $items ) > 3 ) {
+            $list .= sprintf( ' and %d more', count( $items ) - 3 );
+        }
+        return sprintf( '%d %s (%s)', $total, self::items_noun( $contents ), $list );
+    }
+
+    /**
+     * The short form for a subject line (pure): the name of a single
+     * product, else "3 stickers".
+     *
+     * @param array[] $items
+     * @param string  $contents
+     * @return string Plain text.
+     */
+    public static function item_short_phrase( array $items, $contents ) {
+        $contents = trim( (string) $contents );
+        if ( ! $items ) {
+            return '' !== $contents ? $contents : 'letter';
+        }
+        $total = 0;
+        foreach ( $items as $item ) {
+            $total += max( 1, (int) $item['qty'] );
+        }
+        if ( 1 === count( $items ) && 1 === $total ) {
+            return self::shorten_name( $items[0]['name'], 50 );
+        }
+        return sprintf( '%d %s', $total, self::items_noun( $contents ) );
+    }
+
+    /**
+     * The list for the HTML e-mail, in the look of the plugin's other
+     * e-mail widgets: picture (only when the product has one — no empty
+     * or broken image boxes), name, quantity. One line of HTML: the body
+     * goes through nl2br().
+     *
+     * @param array[] $items
+     * @return string HTML, '' for no items.
+     */
+    public static function render_items_html( array $items ) {
+        if ( ! $items ) {
+            return '';
+        }
+        $html  = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin: 16px 0; border: 1px solid #eee; border-radius: 6px; overflow: hidden;">';
+        $html .= '<tr><td style="background: #f9f9f9; padding: 10px 16px; font-size: 13px; font-weight: 600; color: #444; border-bottom: 1px solid #eee;">In the envelope</td></tr>';
+        $last  = count( $items ) - 1;
+        foreach ( array_values( $items ) as $i => $item ) {
+            $name  = esc_html( $item['name'] );
+            $html .= '<tr><td style="padding: 10px 16px;' . ( $i < $last ? ' border-bottom: 1px solid #f0f0f0;' : '' ) . '">';
+            $html .= '<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>';
+            if ( ! empty( $item['image'] ) ) {
+                $html .= '<td width="60" valign="middle" style="width: 60px; padding-right: 12px;"><img src="' . esc_url( $item['image'] ) . '" width="48" height="48" alt="' . esc_attr( $item['name'] ) . '" style="display: block; width: 48px; height: 48px; border: 0; border-radius: 4px; font-size: 10px; line-height: 12px; color: #666;"></td>';
+            }
+            $html .= '<td valign="middle" style="font-size: 14px; line-height: 1.4; color: #333;">' . $name . ' <span style="color: #777; white-space: nowrap;">&times; ' . (int) $item['qty'] . '</span></td>';
+            $html .= '</tr></table></td></tr>';
+        }
+        return $html . '</table>';
+    }
+
+    /**
+     * The same list for the plain-text part.
+     *
+     * @param array[] $items
+     * @return string '' for no items.
+     */
+    public static function render_items_text( array $items ) {
+        if ( ! $items ) {
+            return '';
+        }
+        $lines = array( 'In the envelope:' );
+        foreach ( $items as $item ) {
+            $lines[] = '- ' . (int) $item['qty'] . ' × ' . $item['name'];
+        }
+        return implode( "\n", $lines );
+    }
+
+    /* ------------------------------------------------------------------
+     * Two e-mails, no more
+     * ---------------------------------------------------------------- */
+
+    /** Order id whose status the letter flow is changing right now (0 = none). */
+    private static $quiet_order_id = 0;
+
+    /**
+     * Every shipment of the order is a letter (no box, no supplier
+     * package with a tracking number).
+     *
+     * @param WC_Order $order
+     * @return bool
+     */
+    public static function order_has_only_letters( $order ) {
+        $rows = FST_Shipment::get_by_order( $order->get_id() );
+        if ( empty( $rows ) ) {
+            return false;
+        }
+        foreach ( $rows as $row ) {
+            if ( ! self::is_letter_shipment( $row ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Run a status change the LETTER FLOW makes (Shipped at print,
+     * Completed when the letter counts as delivered). For an order whose
+     * every shipment is a letter, WooCommerce's "Completed order" e-mail
+     * (and any id added through `fst_letter_quiet_emails`) is held back
+     * for exactly this change: the customer gets the letter's own two
+     * e-mails and nothing else. An order that also has a package is not
+     * touched — it gets what any package order gets. Nothing is switched
+     * off site-wide, and a status the owner changes by hand never comes
+     * through here.
+     *
+     * @param WC_Order $order
+     * @param callable $change
+     * @return mixed What $change returns.
+     */
+    public static function quietly( $order, $change ) {
+        if ( ! self::order_has_only_letters( $order ) ) {
+            return call_user_func( $change );
+        }
+
+        $ids   = array_values( array_unique( array_filter( array_map( 'strval', (array) apply_filters( 'fst_letter_quiet_emails', self::QUIET_EMAILS, $order ) ) ) ) );
+        $extra = array_diff( $ids, self::QUIET_EMAILS ); // The built-in one is hooked in the constructor.
+        foreach ( $extra as $id ) {
+            add_filter( 'woocommerce_email_enabled_' . $id, array( __CLASS__, 'hold_back_email' ), PHP_INT_MAX, 2 );
+        }
+        // Decide in this request, while the flag is up, also on a shop that queues its e-mails.
+        add_filter( 'woocommerce_defer_transactional_emails', '__return_false', PHP_INT_MAX );
+
+        $before               = self::$quiet_order_id;
+        self::$quiet_order_id = (int) $order->get_id();
+        try {
+            return call_user_func( $change );
+        } finally {
+            self::$quiet_order_id = $before;
+            if ( function_exists( 'remove_filter' ) ) {
+                remove_filter( 'woocommerce_defer_transactional_emails', '__return_false', PHP_INT_MAX );
+                foreach ( $extra as $id ) {
+                    remove_filter( 'woocommerce_email_enabled_' . $id, array( __CLASS__, 'hold_back_email' ), PHP_INT_MAX );
+                }
+            }
+        }
+    }
+
+    /**
+     * Filter `woocommerce_email_enabled_{id}`: off for the order whose
+     * status the letter flow is changing right now, untouched otherwise.
+     *
+     * @param bool  $enabled
+     * @param mixed $object  The e-mail's order, when it has one.
+     * @return bool
+     */
+    public static function hold_back_email( $enabled, $object = null ) {
+        if ( self::$quiet_order_id && is_object( $object ) && method_exists( $object, 'get_id' ) && (int) $object->get_id() === self::$quiet_order_id ) {
+            return false;
+        }
+        return $enabled;
     }
 
     /**
@@ -1195,8 +1709,23 @@ class FST_Letters {
 
     /* ------------------------------------------------------------------
      * "Delivered" for a letter: N hours after its final local scan, or,
-     * with no such scan, 7 days after it was mailed
+     * with no such scan, 10 days (a setting) after it was mailed
      * ---------------------------------------------------------------- */
+
+    /**
+     * Days after Mark mailed a letter with no final local scan counts as
+     * delivered: the Letters setting, whole days, 3 to 60; 10 when it was
+     * never saved or is not a number.
+     *
+     * @return int
+     */
+    public static function no_scan_delivered_days() {
+        $saved = self::setting( 'delivered_no_scan_days' );
+        if ( ! is_numeric( $saved ) || (int) $saved < 1 ) {
+            return self::NO_SCAN_DELIVERED_DAYS;
+        }
+        return max( self::NO_SCAN_DELIVERED_MIN, min( self::NO_SCAN_DELIVERED_MAX, (int) $saved ) );
+    }
 
     /**
      * Hours after the final local scan a letter counts as delivered: the
@@ -1229,8 +1758,9 @@ class FST_Letters {
      *     the status is then At local post office / Likely delivered):
      *     N hours after it (complete_at());
      *   - mailed but never scanned there (USPS scans off, or sorted by
-     *     hand): 7 days after it was mailed — only for the letter in use,
-     *     not one that was resent because it got lost.
+     *     hand): 10 days after it was mailed (no_scan_delivered_days()) —
+     *     only for the letter in use, not one that was resent because it
+     *     got lost.
      *
      * @param string $status        The letter's shipment status.
      * @param string $final_scan_at Site-time MySQL datetime, '' for none.
@@ -1248,7 +1778,7 @@ class FST_Letters {
         }
         $mailed = self::to_time( $mailed_at );
         if ( $mailed && 'active' === $state ) {
-            return gmdate( 'Y-m-d H:i:s', $mailed + self::NO_SCAN_DELIVERED_DAYS * DAY_IN_SECONDS );
+            return gmdate( 'Y-m-d H:i:s', $mailed + self::no_scan_delivered_days() * DAY_IN_SECONDS );
         }
         return '';
     }
@@ -1293,23 +1823,101 @@ class FST_Letters {
     }
 
     /**
+     * How a letter stands for its order's delivery (reads its letter row):
+     *   delivered  it counts as delivered now;
+     *   pending    the letter in use (state active) that does not count
+     *              yet — not mailed, in the mail, forwarded / returned;
+     *   none       not a letter, no letter row, or a letter replaced by a
+     *              Resend that never counted.
+     *
+     * @param object $shipment usps_letter shipment row.
+     * @param string $now      Site-time MySQL datetime; default now.
+     * @return string
+     */
+    public static function shipment_delivery_state( $shipment, $now = '' ) {
+        if ( ! self::is_letter_shipment( $shipment ) ) {
+            return 'none';
+        }
+        $letter = self::get_by_shipment( (int) $shipment->id );
+        if ( ! $letter ) {
+            return 'none';
+        }
+        $state = isset( $letter->state ) ? $letter->state : 'active';
+        if ( self::counts_as_delivered(
+            $shipment->status,
+            isset( $letter->final_scan_at ) ? $letter->final_scan_at : '',
+            $now ? $now : current_time( 'mysql' ),
+            isset( $letter->mailed_at ) ? $letter->mailed_at : '',
+            $state
+        ) ) {
+            return 'delivered';
+        }
+        return 'active' === $state ? 'pending' : 'none';
+    }
+
+    /**
+     * What the rest of the order (everything that is not this order's
+     * letters) still needs before the order can complete — for the letter
+     * box:
+     *   false      a line has no shipment yet (the medication's tracking
+     *              number is not on the order);
+     *   'package'  every line has a shipment, a package is not delivered yet;
+     *   true       nothing: sticker-only, or the packages are delivered.
+     *
+     * @param WC_Order $order
+     * @return bool|string
+     */
+    public static function rest_of_order( $order ) {
+        if ( ! self::order_fully_covered( $order ) ) {
+            return false;
+        }
+        foreach ( FST_Shipment::get_by_order( $order->get_id() ) as $row ) {
+            if ( ! self::is_letter_shipment( $row ) && 'delivered' !== $row->status ) {
+                return 'package';
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The letter box's line for a letter that is not mailed yet (pure).
+     *
+     * @param bool   $printed      Its label was printed.
+     * @param string $order_status The order's status.
+     * @param bool   $covered      Every line of the order has a shipment.
+     * @param string $contents     The letter's contents word.
+     * @return string '' before the first print.
+     */
+    public static function unmailed_line( $printed, $order_status, $covered, $contents = 'sticker' ) {
+        if ( ! $printed ) {
+            return '';
+        }
+        if ( 'processing' === $order_status && ! $covered ) {
+            $what = self::contents_phrase( (object) array( 'contents' => $contents ) );
+            return ucfirst( $what ) . ' printed. The order will be marked Shipped when the rest of the order has a tracking number.';
+        }
+        return 'Click Mark mailed once it is in the mail: the customer is told then, and the order can only complete after that.';
+    }
+
+    /**
      * The letter box's line, e.g. "Final local scan 11-30-26 2:14 PM (post
      * office time) — completes 12-01-26 2:14 PM", or, with no scan there,
-     * "No scan at the customer's post office yet — completes 12-07-26
-     * 2:14 PM (7 days after it was mailed)".
+     * "No scan at the customer's post office yet — completes 12-10-26
+     * 2:14 PM (10 days after it was mailed)".
      *
      * The scan time is the post office's own clock (IV-MTR gives local
      * times); the 24 hours are counted on it as it is.
      *
-     * @param string $final_scan_at Site-time MySQL datetime ('' = none).
-     * @param string $now           Site-time MySQL datetime.
-     * @param bool   $auto_complete Auto-Complete Orders is on.
-     * @param string $mailed_at     Site-time MySQL datetime ('' = not mailed).
-     * @param bool   $covered       Every item of the order has a shipment (else the
-     *                              order cannot complete by itself, and the line says so).
+     * @param string      $final_scan_at Site-time MySQL datetime ('' = none).
+     * @param string      $now           Site-time MySQL datetime.
+     * @param bool        $auto_complete Auto-Complete Orders is on.
+     * @param string      $mailed_at     Site-time MySQL datetime ('' = not mailed).
+     * @param bool|string $rest          rest_of_order(): true = nothing else is
+     *                                   outstanding; 'package' = a package is still on
+     *                                   its way; false = a line has no shipment yet.
      * @return string '' when the letter is neither scanned there nor mailed.
      */
-    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '', $covered = true ) {
+    public static function completion_line( $final_scan_at, $now, $auto_complete, $mailed_at = '', $rest = true ) {
         $fmt = static function ( $mysql ) {
             return gmdate( 'm-d-y g:i A', self::to_time( $mysql ) );
         };
@@ -1320,18 +1928,27 @@ class FST_Letters {
         } elseif ( self::to_time( $mailed_at ) ) {
             $at   = self::delivered_at( 'in_transit', '', $mailed_at, 'active' );
             $line = 'No scan at the customer\'s post office yet — ';
-            $tail = sprintf( ' (%d days after it was mailed)', self::NO_SCAN_DELIVERED_DAYS );
+            $tail = sprintf( ' (%d days after it was mailed)', self::no_scan_delivered_days() );
         } else {
             return '';
         }
+
+        // What the order still waits for besides this letter.
+        $waits = '';
+        if ( $auto_complete && 'package' === $rest ) {
+            $waits = '. The order completes when the package is delivered too.';
+        } elseif ( $auto_complete && false === $rest ) {
+            $waits = '. The order completes once the rest of the order has a tracking number and is delivered.';
+        }
+
         if ( self::to_time( $now ) >= self::to_time( $at ) ) {
-            return $line . 'counted as delivered ' . $fmt( $at ) . $tail;
+            return $line . 'counted as delivered ' . $fmt( $at ) . $tail . $waits;
         }
         if ( ! $auto_complete ) {
             return $line . 'counts as delivered ' . $fmt( $at ) . $tail . ' (Auto-Complete Orders is off)';
         }
-        if ( ! $covered ) {
-            return $line . 'counts as delivered ' . $fmt( $at ) . $tail . '. Other items on this order have no shipment, so the order will not complete by itself.';
+        if ( '' !== $waits ) {
+            return $line . 'counts as delivered ' . $fmt( $at ) . $tail . $waits;
         }
         return $line . 'completes ' . $fmt( $at ) . $tail;
     }
@@ -1351,7 +1968,7 @@ class FST_Letters {
 
     /**
      * Cron: every letter that has just come to count as delivered (N hours
-     * after its final local scan, or 7 days after mailing with no such
+     * after its final local scan, or 10 days after mailing with no such
      * scan) is counted once (delivered_counted_at), and its order gets the
      * Auto-Complete check.
      */
@@ -1361,7 +1978,7 @@ class FST_Letters {
         $shipments = FST_Shipment::table();
         $now_t     = self::to_time( current_time( 'mysql' ) );
         $cutoff    = gmdate( 'Y-m-d H:i:s', $now_t - self::complete_after_hours() * HOUR_IN_SECONDS );
-        $mailed_by = gmdate( 'Y-m-d H:i:s', $now_t - self::NO_SCAN_DELIVERED_DAYS * DAY_IN_SECONDS );
+        $mailed_by = gmdate( 'Y-m-d H:i:s', $now_t - self::no_scan_delivered_days() * DAY_IN_SECONDS );
 
         $rows = $wpdb->get_results( $wpdb->prepare(
             "SELECT l.* FROM {$letters} l INNER JOIN {$shipments} s ON s.id = l.shipment_id
@@ -1392,7 +2009,7 @@ class FST_Letters {
         if ( $letter && self::to_time( isset( $letter->final_scan_at ) ? $letter->final_scan_at : '' ) ) {
             return sprintf( '%d hours after its final local scan', self::complete_after_hours() );
         }
-        return sprintf( '%d days after it was mailed, with no scan at the customer\'s post office', self::NO_SCAN_DELIVERED_DAYS );
+        return sprintf( '%d days after it was mailed, with no scan at the customer\'s post office', self::no_scan_delivered_days() );
     }
 
     /**

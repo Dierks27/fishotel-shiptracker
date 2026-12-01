@@ -4,8 +4,10 @@
  * 1.10.0). Each section is a finding the reviews proved on a test site:
  *
  *   1. A letter USPS never scans at the customer's post office (scans off,
- *      or a hand-sorted letter) still counts as delivered: 7 days after it
- *      was mailed. Before, a fish + sticker order stayed Shipped for ever.
+ *      or a hand-sorted letter) still counts as delivered: 10 days after
+ *      it was mailed (it was 7 days until the owner's answer of 1 Dec; the
+ *      setting is tested in letters-mixed-test.php). Before, a fish +
+ *      sticker order stayed Shipped for ever.
  *   2. The hours after the final local scan are the Letters setting
  *      ("likely delivered" after N hours, 24 by default) — one number, not
  *      two that can disagree.
@@ -19,8 +21,9 @@
  *      failing: a letter scan runs no package Status Action, letters stay
  *      out of the package poll queue, the late list, the box cost report
  *      and a fulfillment order's view of its sources.
- *   7. Wording the customer and the owner read: the "mailed" e-mail makes
- *      no promise of a follow-up; several stickers are "stickers"; a
+ *   7. Wording the customer and the owner read: the "mailed" e-mail
+ *      promises one more update at most (letters-emails-test.php has the
+ *      rest); several stickers are "stickers"; a
  *      missing setting list names everything missing at once; a non-US
  *      address is refused.
  *
@@ -112,39 +115,39 @@ $fst_test_options['fst_auto_complete_orders'] = '1';
 $fst_test_options['fst_letter_settings']      = array( 'email_in_transit' => 'no', 'email_out_for_delivery' => 'no', 'email_likely_delivered' => 'no' );
 
 // ---------------------------------------------------------------------------
-echo "1. A letter with no scan at the customer's post office counts as delivered 7 days after mailing\n";
+echo "1. A letter with no scan at the customer's post office counts as delivered 10 days after mailing\n";
 // ---------------------------------------------------------------------------
-fst_assert_same( 7, defined( 'FST_Letters::NO_SCAN_DELIVERED_DAYS' ) ? FST_Letters::NO_SCAN_DELIVERED_DAYS : null, 'the fallback is 7 days' );
-fst_assert_same( '2026-12-05 10:00:00', fst_rv_call( 'FST_Letters', 'delivered_at', array( 'in_transit', '', '2026-11-28 10:00:00', 'active' ) ), 'mailed, no scans: counts as delivered 7 days after mailing' );
+fst_assert_same( 10, defined( 'FST_Letters::NO_SCAN_DELIVERED_DAYS' ) ? FST_Letters::NO_SCAN_DELIVERED_DAYS : null, 'the fallback is 10 days' );
+fst_assert_same( '2026-12-08 10:00:00', fst_rv_call( 'FST_Letters', 'delivered_at', array( 'in_transit', '', '2026-11-28 10:00:00', 'active' ) ), 'mailed, no scans: counts as delivered 10 days after mailing' );
 fst_assert_same( '2026-12-07 08:00:00', fst_rv_call( 'FST_Letters', 'delivered_at', array( 'out_for_delivery', '2026-12-06 08:00:00', '2026-11-28 10:00:00', 'active' ) ), 'a final local scan, when there is one, decides (24 hours after it)' );
 fst_assert_same( '', fst_rv_call( 'FST_Letters', 'delivered_at', array( 'exception', '', '2026-11-28 10:00:00', 'active' ) ), 'forwarded / returned, an Exception, never counts' );
 fst_assert_same( '', fst_rv_call( 'FST_Letters', 'delivered_at', array( 'in_transit', '', '2026-11-28 10:00:00', 'resent' ) ), 'a letter that was resent because it got lost never counts' );
 fst_assert_same( '', fst_rv_call( 'FST_Letters', 'delivered_at', array( 'label_created', '', '', 'active' ) ), 'not mailed yet: never' );
-fst_assert_same( false, fst_rv_call( 'FST_Letters', 'counts_as_delivered', array( 'in_transit', '', '2026-12-05 09:59:59', '2026-11-28 10:00:00' ) ), 'one second short of 7 days: not yet' );
-fst_assert_same( true, fst_rv_call( 'FST_Letters', 'counts_as_delivered', array( 'in_transit', '', '2026-12-05 10:00:00', '2026-11-28 10:00:00' ) ), '7 days on: counts' );
+fst_assert_same( false, fst_rv_call( 'FST_Letters', 'counts_as_delivered', array( 'in_transit', '', '2026-12-08 09:59:59', '2026-11-28 10:00:00' ) ), 'one second short of 10 days: not yet' );
+fst_assert_same( true, fst_rv_call( 'FST_Letters', 'counts_as_delivered', array( 'in_transit', '', '2026-12-08 10:00:00', '2026-11-28 10:00:00' ) ), '10 days on: counts' );
 
-$fst_test_now = '2026-12-06 09:00:00';
+$fst_test_now = '2026-12-09 09:00:00';
 $o  = fst_rv_order( 300, array( 301 => 'fish', 302 => 'sticker' ), 'shipped' );
 fst_rv_ship( 300, '1ZTESTBOX0000000300', 'ups', array( 301 ), 'delivered' );
 $ls = fst_rv_ship( 300, 'IMB300', 'usps_letter', array( 302 ), 'in_transit' );
 $l  = fst_rv_letter( $ls, 300, array( 'mailed_at' => '2026-11-28 10:00:00', 'label_printed_at' => '2026-11-28 09:00:00' ) );
 $delivered = new ReflectionMethod( 'FST_Tracker', 'is_order_fully_delivered' );
 $delivered->setAccessible( true );
-fst_assert_same( true, $delivered->invoke( new FST_Tracker(), $o ), 'fish box delivered + letter mailed 8 days ago with no scans: every line delivered' );
+fst_assert_same( true, $delivered->invoke( new FST_Tracker(), $o ), 'fish box delivered + letter mailed 11 days ago with no scans: every line delivered' );
 fst_assert_same( 'completed', fst_rv_call( 'FST_Letters', 'count_delivered', array( FST_Letters::get( $l->id ) ) ), 'cron completes the fish + sticker order' );
 fst_assert_same( 'completed', $o->get_status(), '... Completed' );
-fst_assert_same( 1, preg_match( '/7 days after it was mailed/', fst_rv_notes( $o ) ), '... with a note that says why (7 days after it was mailed)' );
+fst_assert_same( 1, preg_match( '/10 days after it was mailed/', fst_rv_notes( $o ) ), '... with a note that says why (10 days after it was mailed)' );
 $row = $wpdb->row( 'wp_fst_letters', $l->id );
-fst_assert_same( '2026-12-05 10:00:00', $row['delivered_counted_at'], 'the moment it counted is kept (mailed + 7 days)' );
+fst_assert_same( '2026-12-08 10:00:00', $row['delivered_counted_at'], 'the moment it counted is kept (mailed + 10 days)' );
 
 $o  = fst_rv_order( 310, array( 311 => 'sticker' ), 'shipped' );
 $ls = fst_rv_ship( 310, 'IMB310', 'usps_letter', array( 311 ), 'in_transit' );
 $l  = fst_rv_letter( $ls, 310, array( 'mailed_at' => '2026-12-02 10:00:00' ) );
-fst_assert_same( 'not_yet', fst_rv_call( 'FST_Letters', 'count_delivered', array( $l ) ), 'sticker-only, mailed 4 days ago: not yet' );
+fst_assert_same( 'not_yet', fst_rv_call( 'FST_Letters', 'count_delivered', array( $l ) ), 'sticker-only, mailed 7 days ago: not yet' );
 fst_assert_same( 'shipped', $o->get_status(), '... still Shipped' );
 
 fst_assert_same(
-    'No scan at the customer\'s post office yet — completes 12-09-26 10:00 AM (7 days after it was mailed)',
+    'No scan at the customer\'s post office yet — completes 12-12-26 10:00 AM (10 days after it was mailed)',
     fst_rv_call( 'FST_Letters', 'completion_line', array( '', '2026-12-06 09:00:00', true, '2026-12-02 10:00:00' ) ),
     'the letter box says when a letter with no scans completes'
 );
@@ -155,9 +158,9 @@ fst_assert_same(
 );
 fst_assert_same( '', fst_rv_call( 'FST_Letters', 'completion_line', array( '', '2026-12-06 09:00:00', true, '' ) ), 'not mailed: no line' );
 fst_assert_same(
-    'No scan at the customer\'s post office yet — counts as delivered 12-09-26 10:00 AM (7 days after it was mailed). Other items on this order have no shipment, so the order will not complete by itself.',
+    'No scan at the customer\'s post office yet — counts as delivered 12-12-26 10:00 AM (10 days after it was mailed). The order completes once the rest of the order has a tracking number and is delivered.',
     fst_rv_call( 'FST_Letters', 'completion_line', array( '', '2026-12-06 09:00:00', true, '2026-12-02 10:00:00', false ) ),
-    'medication the supplier ships + the sticker: the box does not promise the order completes'
+    'medication the supplier ships + the sticker, no tracking number on the order yet: the box says what the order waits for'
 );
 
 // ---------------------------------------------------------------------------
@@ -297,7 +300,7 @@ echo "\n7. Words the customer and the owner read\n";
 // ---------------------------------------------------------------------------
 $tpl = FST_Letters::default_templates();
 fst_assert_same( 0, preg_match( '/when it\'s close/i', $tpl['in_transit']['body'] ), 'the "mailed" e-mail no longer promises a note "when it\'s close"' );
-fst_assert_same( 1, preg_match( '/may be the only/i', $tpl['in_transit']['body'] ), '... it says this may be the only update' );
+fst_assert_same( 1, preg_match( '/one more update from us at most/i', $tpl['in_transit']['body'] ), '... it says there is one more update at most (true with scans on or off)' );
 fst_assert_same( 0, preg_match( '/\{tracking_progress\}/', $tpl['in_transit']['body'] ), '... and shows no step-by-step progress bar' );
 
 $two = fst_rv_order( 370, array( 371 => 'sticker' ), 'processing', array( FST_Letters::STICKER_META => '2' ) );

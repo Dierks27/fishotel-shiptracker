@@ -75,9 +75,32 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 }, PHP_INT_MAX, 3 ); // Last, so a site guard that blocks HTTP does not answer first.
 
 add_filter( 'pre_wp_mail', function ( $null, $atts ) {
+    // The plain-text part of a letter e-mail is handed to PHPMailer later
+    // (phpmailer_init), which this capture never reaches: keep it here.
+    $atts['text']          = FST_Letters::$alt_body;
     $GLOBALS['e2e_mail'][] = $atts;
     return true;
 }, 10, 2 );
+
+/**
+ * Every captured e-mail to one address — but not the ones WooCommerce sent
+ * while the test made the order ("order received": that is the checkout's
+ * e-mail, not the letter's).
+ */
+function e2e_mail_to( $to ) {
+    return array_values( array_filter( $GLOBALS['e2e_mail'], function ( $m ) use ( $to ) {
+        return $m['to'] === $to && empty( $m['setup'] );
+    } ) );
+}
+
+/** Mark the e-mails captured since $from as sent by making an order. */
+function e2e_mail_setup( $from ) {
+    foreach ( $GLOBALS['e2e_mail'] as $k => $m ) {
+        if ( $k >= $from ) {
+            $GLOBALS['e2e_mail'][ $k ]['setup'] = true;
+        }
+    }
+}
 
 function e2e_mail_count( $to, $subject_part ) {
     $n = 0;
@@ -124,6 +147,7 @@ update_option( 'fst_letter_settings', array(
 ) );
 
 function e2e_order( $street = '742 Example Ave', $sticker = true, $with_med = false ) {
+    $mail_before = count( $GLOBALS['e2e_mail'] );
     $o = wc_create_order();
     $p = new WC_Product_Simple();
     $p->set_name( 'Test Sticker' );
@@ -162,6 +186,7 @@ function e2e_order( $street = '742 Example Ave', $sticker = true, $with_med = fa
     $o->set_status( 'processing' );
     $o->calculate_totals();
     $o->save();
+    e2e_mail_setup( $mail_before );
     return wc_get_order( $o->get_id() );
 }
 
@@ -221,7 +246,7 @@ $r = FST_Letters::mark_mailed( $letter->id );
 e2e( true === $r, 'mark mailed' );
 $ship = FST_Shipment::get( $letter->shipment_id );
 e2e( 'in_transit' === $ship->status, 'status → In Transit after Mark mailed' );
-e2e( 1 === e2e_mail_count( 'customer@example.com', 'Your sticker is on its way' ), '"Your sticker is on its way!" email sent once' );
+e2e( 1 === e2e_mail_count( 'customer@example.com', "We've mailed your Test Sticker" ), '"We\'ve mailed your Test Sticker" email sent once (it names the product)' );
 e2e( 'shipped' === wc_get_order( $order->get_id() )->get_status(), 'a letter scan or Mark mailed does not change the order status' );
 
 // ---------------------------------------------------------------------------
@@ -253,7 +278,7 @@ FST_Shipment::update( $letter->shipment_id, array( 'last_checked' => null ) );
 FST_Letters::run_cron();
 $ship = FST_Shipment::get( $letter->shipment_id );
 e2e( 'in_transit' === $ship->status && 2 === count( FST_Shipment::get_events( $ship->id ) ), 'origin scans stored as events, still In Transit' );
-e2e( 1 === e2e_mail_count( 'customer@example.com', 'on its way' ), 'no duplicate "on its way" email on first scans' );
+e2e( 1 === e2e_mail_count( 'customer@example.com', "We've mailed" ), 'no duplicate "we\'ve mailed" email on first scans' );
 e2e( 2 === (int) FST_Letters::get( $letter->id )->scan_count, 'scan count recorded on the letter' );
 
 $GLOBALS['e2e_scans'][ $letter->imb ][] = e2e_scan( $now - 6 * HOUR_IN_SECONDS, '895', 'Phase 2 - Destination Processing' );
@@ -262,7 +287,12 @@ FST_Shipment::update( $letter->shipment_id, array( 'last_checked' => null ) );
 FST_Letters::run_cron();
 $ship = FST_Shipment::get( $letter->shipment_id );
 e2e( 'out_for_delivery' === $ship->status, 'carrier-route sort → Out for Delivery ("At local post office")' );
-e2e( 0 === e2e_mail_count( 'customer@example.com', 'local post office' ), 'no OFD email by default (setting off)' );
+e2e( 1 === e2e_mail_count( 'customer@example.com', 'Your local post office has your Test Sticker' ), 'the final local scan sends "Your local post office has your Test Sticker" (on by default)' );
+// A later scan at the same post office: never a second one.
+$GLOBALS['e2e_scans'][ $letter->imb ][] = e2e_scan( $now - 1 * HOUR_IN_SECONDS, '919', 'Phase 3c - Destination Sequenced Carrier Sortation' );
+FST_Shipment::update( $letter->shipment_id, array( 'last_checked' => null ) );
+FST_Letters::run_cron();
+e2e( 1 === e2e_mail_count( 'customer@example.com', 'local post office' ), 'a later scan of the same letter sends no second one' );
 
 // 30 h of silence after the final sort.
 foreach ( $GLOBALS['e2e_scans'][ $letter->imb ] as &$sc ) {
@@ -273,11 +303,13 @@ FST_Shipment::update( $letter->shipment_id, array( 'last_checked' => null ) );
 FST_Letters::run_cron();
 $ship = FST_Shipment::get( $letter->shipment_id );
 e2e( 'likely_delivered' === $ship->status, 'no scans for 24h+ after final sort → Likely Delivered' );
-e2e( 1 === e2e_mail_count( 'customer@example.com', 'should be in your mailbox' ), '"should be in your mailbox" email sent' );
+e2e( 0 === e2e_mail_count( 'customer@example.com', 'should be in your mailbox' ), 'no "should be in your mailbox" email a day later (off by default)' );
+e2e( 1 === e2e_mail_count( 'customer@example.com', 'local post office' ), '... and still only one "local post office" email' );
 e2e( empty( $ship->delivered_date ), 'never recorded as delivered' );
 $counted = FST_Letters::get( $letter->id );
 e2e( ! empty( $counted->final_scan_at ) && FST_Letters::complete_at( $counted->final_scan_at ) === $counted->delivered_counted_at, 'counted as delivered 24 hours after the final local scan' );
 e2e( 'completed' === wc_get_order( $order->get_id() )->get_status(), 'sticker-only order auto-completed 24 hours after the final local scan (from cron)' );
+e2e( 2 === count( e2e_mail_to( 'customer@example.com' ) ), 'sticker-only order, start to Completed: exactly two customer emails from the whole site (WooCommerce\'s "Completed order" email is held back)' );
 $all_mail = wp_list_pluck( $GLOBALS['e2e_mail'], 'subject' );
 e2e( 0 === count( preg_grep( '/delivered/i', $all_mail ) ), 'no email subject ever says "Delivered"' );
 
@@ -400,7 +432,7 @@ FST_Shipment::delete( $nb_letter->shipment_id );
 e2e( 'voided' === FST_Letters::get( $nb_letter->id )->state, 'removing the letter shipment voids the letter' );
 
 // ---------------------------------------------------------------------------
-// 10. 30 Nov reviews: no scans → delivered 7 days after mailing; Void notes;
+// 10. 30 Nov reviews: no scans → delivered 10 days after mailing; Void notes;
 //     a pasted barcode; a USPS scan login that stops working.
 // ---------------------------------------------------------------------------
 $ago = function ( $days ) {
@@ -410,12 +442,12 @@ $fs_order  = e2e_order();
 $fs_letter = FST_Letters::get_or_create_for_order( $fs_order );
 FST_Letters::record_print( $fs_letter );
 e2e( 'shipped' === wc_get_order( $fs_order->get_id() )->get_status(), 'no-scan letter: Shipped at print' );
-FST_Letters::mark_mailed( $fs_letter->id, $ago( 6 ) );
+FST_Letters::mark_mailed( $fs_letter->id, $ago( 9 ) );
 FST_Letters::count_due_delivered();
-e2e( 'shipped' === wc_get_order( $fs_order->get_id() )->get_status(), 'mailed 6 days ago, never scanned: not delivered yet' );
-FST_Letters::update( $fs_letter->id, array( 'mailed_at' => $ago( 7.1 ) ) );
+e2e( 'shipped' === wc_get_order( $fs_order->get_id() )->get_status(), 'mailed 9 days ago, never scanned: not delivered yet (10 days, not 7)' );
+FST_Letters::update( $fs_letter->id, array( 'mailed_at' => $ago( 10.1 ) ) );
 FST_Letters::count_due_delivered();
-e2e( 'completed' === wc_get_order( $fs_order->get_id() )->get_status(), 'mailed 7+ days ago, never scanned: counts as delivered, the sticker-only order completes (cron SQL on MySQL)' );
+e2e( 'completed' === wc_get_order( $fs_order->get_id() )->get_status(), 'mailed 10+ days ago, never scanned: counts as delivered, the sticker-only order completes (cron SQL on MySQL)' );
 e2e( '' !== (string) FST_Letters::get( $fs_letter->id )->delivered_counted_at, '... and the moment is kept' );
 
 // Fish box + sticker letter: the box is delivered, the letter is never scanned.
@@ -425,11 +457,11 @@ $fb_letter = FST_Letters::get_or_create_for_order( $fb_order );
 $fb_box   = FST_Shipment::create( array( 'order_id' => $fb_order->get_id(), 'tracking_number' => '1ZE2EFISHBOX000001', 'carrier' => 'ups', 'status' => 'in_transit', 'line_item_ids' => wp_json_encode( array( (int) end( $fb_items ) ) ) ) );
 FST_Letters::record_print( $fb_letter );
 e2e( 'shipped' === wc_get_order( $fb_order->get_id() )->get_status(), 'fish box + sticker letter: Shipped at print' );
-FST_Letters::mark_mailed( $fb_letter->id, $ago( 8 ) );
+FST_Letters::mark_mailed( $fb_letter->id, $ago( 11 ) );
 FST_Shipment::update( $fb_box, array( 'status' => 'delivered' ) );
 FST()->tracker->process_status_change_external( FST_Shipment::get( $fb_box ), 'in_transit', 'delivered' );
 FST_Letters::count_due_delivered();
-e2e( 'completed' === wc_get_order( $fb_order->get_id() )->get_status(), 'box delivered + letter mailed 8 days ago with no scans: the order completes (it used to stay Shipped)' );
+e2e( 'completed' === wc_get_order( $fb_order->get_id() )->get_status(), 'box delivered + letter mailed 11 days ago with no scans: the order completes (it used to stay Shipped)' );
 
 // Void & regenerate after Shipped: one "voided" note, naming the OLD barcode.
 $vd_order  = e2e_order();
@@ -474,5 +506,228 @@ $s['ivmtr_username'] = 'bcguser';
 update_option( 'fst_letter_settings', $s );
 $t = FST_IVMTR::test_connection();
 e2e( ! is_wp_error( $t ) && FST_IVMTR::is_ready() && '' === get_option( FST_IVMTR::BROKEN_OPTION, '' ), 'after the login is fixed, Test IV-MTR connection turns scans back on and clears the notice' );
+
+// ---------------------------------------------------------------------------
+// 11. The owner's answers of 1 Dec: two e-mails that name and show the
+//     products; the last one once and only after a final local scan; the
+//     10-day setting; a medication + sticker order through to Completed.
+// ---------------------------------------------------------------------------
+$GLOBALS['e2e_seq'] = 0;
+/**
+ * An order with named products. $lines: array( name, quantity, 'sticker' | 'other', picture? ).
+ * Returns array( order, item ids in line order, product ids ).
+ */
+function e2e_named_order( array $lines, $first_name = 'Robin' ) {
+    $GLOBALS['e2e_seq']++;
+    $mail_before = count( $GLOBALS['e2e_mail'] );
+    $o     = wc_create_order();
+    $items = array();
+    $prods = array();
+    foreach ( $lines as $line ) {
+        $p = new WC_Product_Simple();
+        $p->set_name( $line[0] );
+        $p->set_regular_price( 'sticker' === $line[2] ? '0' : '20' );
+        if ( ! empty( $line[3] ) && function_exists( 'imagecreatetruecolor' ) ) {
+            // A small picture made here (nothing is downloaded).
+            $upload = wp_upload_dir();
+            $file   = trailingslashit( $upload['path'] ) . 'e2e-sticker-' . uniqid() . '.png';
+            $im     = imagecreatetruecolor( 300, 300 );
+            imagefill( $im, 0, 0, imagecolorallocate( $im, 30, 120, 200 ) );
+            imagepng( $im, $file );
+            imagedestroy( $im );
+            $att = wp_insert_attachment( array( 'post_mime_type' => 'image/png', 'post_title' => 'e2e sticker picture', 'post_status' => 'inherit' ), $file );
+            require_once ABSPATH . 'wp-admin/includes/image.php';
+            wp_update_attachment_metadata( $att, wp_generate_attachment_metadata( $att, $file ) );
+            $p->set_image_id( $att );
+        }
+        $p->save();
+        $item_id = $o->add_product( $p, $line[1] );
+        if ( 'sticker' === $line[2] ) {
+            wc_update_order_item_meta( $item_id, '_fh_sticker', 'free' );
+        }
+        $items[] = (int) $item_id;
+        $prods[] = $p->get_id();
+    }
+    $o->set_billing_first_name( $first_name );
+    $o->set_billing_last_name( 'Example' );
+    $o->set_billing_email( 'customer' . $GLOBALS['e2e_seq'] . '@example.com' );
+    $o->set_shipping_first_name( '' !== $first_name ? $first_name : 'Robin' );
+    $o->set_shipping_last_name( 'Example' );
+    $o->set_shipping_address_1( '742 Example Ave' );
+    $o->set_shipping_city( 'Sampleton' );
+    $o->set_shipping_state( 'MN' );
+    $o->set_shipping_postcode( '55555' );
+    $o->set_shipping_country( 'US' );
+    $o->update_meta_data( FST_Letters::STICKER_META, '1' );
+    $o->update_meta_data( '_fishotel_shipping_date_checked', '1' );
+    $o->set_status( 'processing' );
+    $o->calculate_totals();
+    $o->save();
+    e2e_mail_setup( $mail_before );
+    return array( wc_get_order( $o->get_id() ), $items, $prods );
+}
+
+/** USPS scans the letter at the customer's own post office $hours ago; cron polls. */
+function e2e_final_scan( $letter, $hours ) {
+    $GLOBALS['e2e_scans'][ $letter->imb ][] = e2e_scan( current_time( 'timestamp' ) - (int) round( $hours * HOUR_IN_SECONDS ), '919', 'Phase 3c - Destination Sequenced Carrier Sortation' );
+    FST_Shipment::update( $letter->shipment_id, array( 'last_checked' => null ) );
+    FST_Letters::run_cron();
+}
+
+/** $hours pass: every scan of the letter moves back, cron polls. */
+function e2e_hours_pass( $letter, $hours ) {
+    if ( isset( $GLOBALS['e2e_scans'][ $letter->imb ] ) ) {
+        foreach ( $GLOBALS['e2e_scans'][ $letter->imb ] as &$sc ) {
+            $sc['scan_date_time'] = gmdate( 'Y-m-d\TH:i:s', strtotime( $sc['scan_date_time'] . ' UTC' ) - (int) round( $hours * HOUR_IN_SECONDS ) );
+        }
+        unset( $sc );
+    }
+    FST_Shipment::update( $letter->shipment_id, array( 'last_checked' => null ) );
+    FST_Letters::run_cron();
+}
+
+e2e( FST_IVMTR::is_ready(), 'section 11 starts with USPS scans on' );
+$defaults = FST_Letters::get_settings();
+e2e( 'yes' === $defaults['email_out_for_delivery'] && 'no' === $defaults['email_likely_delivered'] && 10 === (int) $defaults['delivered_no_scan_days'], 'defaults with nothing saved: local-post-office email on, "likely delivered" email off, 10 days' );
+$cols = $GLOBALS['wpdb']->get_col( 'SHOW COLUMNS FROM ' . FST_Letters::table() );
+e2e( in_array( 'mailed_emailed_at', $cols, true ) && in_array( 'local_emailed_at', $cols, true ), 'the letters table has the two "this email went" columns (from the DB upgrade)' );
+
+$wc_completed    = WC()->mailer()->emails['WC_Email_Customer_Completed_Order'];
+$wc_completed_on = $wc_completed && $wc_completed->is_enabled();
+
+$cases = array(
+    'one sticker'       => array( array( array( 'Blue Tang Sticker', 1, 'sticker', true ) ), 'Robin', "We've mailed your Blue Tang Sticker", 'your Blue Tang Sticker', 'Your local post office has your Blue Tang Sticker' ),
+    'three of one'      => array( array( array( 'Blue Tang Sticker', 3, 'sticker', true ) ), 'Robin', "We've mailed your 3 stickers", 'your 3 stickers (3 × Blue Tang Sticker)', 'Your local post office has your 3 stickers' ),
+    'two different'     => array( array( array( 'Blue Tang Sticker', 1, 'sticker', true ), array( "Sam's Reef & Fin Sticker", 1, 'sticker', false ) ), '', "We've mailed your 2 stickers", 'your 2 stickers (Blue Tang Sticker, Sam&#039;s Reef &amp; Fin Sticker)', 'Your local post office has your 2 stickers' ),
+);
+foreach ( $cases as $name => $c ) {
+    list( $o, $item_ids, $prod_ids ) = e2e_named_order( $c[0], $c[1] );
+    $to = $o->get_billing_email();
+    $l  = FST_Letters::get_or_create_for_order( $o );
+    FST_Letters::record_print( $l );
+    e2e( 'shipped' === wc_get_order( $o->get_id() )->get_status() && 0 === count( e2e_mail_to( $to ) ), "{$name}: Shipped at print, and no email for that" );
+    if ( 'two different' === $name ) {
+        // The second product is deleted before anything is mailed.
+        wp_delete_post( $prod_ids[1], true );
+    }
+    FST_Letters::mark_mailed( $l->id );
+    $mail = e2e_mail_to( $to );
+    $a    = $mail ? $mail[0] : array( 'subject' => '', 'message' => '', 'text' => '', 'headers' => array() );
+    e2e( 1 === count( $mail ) && $c[2] === $a['subject'], "{$name}: Mark mailed sends \"{$c[2]}\"" );
+    e2e( false !== strpos( $a['message'], "We've mailed " . $c[3] ), "{$name}: it names the products where it opens" );
+    e2e( false !== strpos( $a['message'], 'In the envelope' ) && ( 1 === substr_count( $a['message'], '<img ' ) ) === function_exists( 'imagecreatetruecolor' ), "{$name}: it shows the list, with a picture only where the product has one" );
+    e2e( false !== strpos( $a['message'], '' === $c[1] ? 'Hi there,' : 'Hi Robin,' ) && false === strpos( $a['message'], 'Hi ,' ), "{$name}: greeting" . ( '' === $c[1] ? ' ("Hi there," for no first name)' : '' ) );
+    e2e( '' !== (string) $a['text'] && $a['text'] === wp_strip_all_tags( $a['text'] ) && false !== strpos( $a['text'], 'In the envelope:' ), "{$name}: it has a plain-text part with the list" );
+    e2e( 1 === count( preg_grep( '/^Reply-To: /', (array) $a['headers'] ) ), "{$name}: it has a Reply-To header" );
+    e2e( 0 === preg_match( '/\{[a-z_]+\}/', $a['subject'] . $a['message'] . $a['text'] ), "{$name}: no shortcode left unfilled" );
+
+    // In transit at the regional plant: nothing.
+    $GLOBALS['e2e_scans'][ $l->imb ] = array( e2e_scan( current_time( 'timestamp' ) - 20 * HOUR_IN_SECONDS, '891', 'Phase 1a - Origin Processing' ) );
+    FST_Shipment::update( $l->shipment_id, array( 'last_checked' => null ) );
+    FST_Letters::run_cron();
+    e2e( 1 === count( e2e_mail_to( $to ) ), "{$name}: a scan before the local post office sends nothing" );
+
+    e2e_final_scan( $l, 2 );
+    $mail = e2e_mail_to( $to );
+    $b    = isset( $mail[1] ) ? $mail[1] : array( 'subject' => '', 'message' => '', 'text' => '' );
+    e2e( 2 === count( $mail ) && $c[4] === $b['subject'], "{$name}: the final local scan sends \"{$c[4]}\"" );
+    e2e( false !== strpos( $b['message'], 'your local post office now has ' . $c[3] ) && false !== strpos( $b['message'], 'In the envelope' ), "{$name}: it names and shows the products" );
+    e2e( false !== strpos( $b['message'], 'last update' ) && false === stripos( $b['message'], 'complete' ), "{$name}: it says it is the last update, and never \"complete\"" );
+    e2e( false !== strpos( (string) $b['text'], 'local post office' ) && false !== strpos( (string) $b['text'], 'In the envelope:' ), "{$name}: plain-text part" );
+    if ( 'two different' === $name ) {
+        e2e( false !== strpos( $b['text'], "2 stickers (Blue Tang Sticker, Sam's Reef & Fin Sticker)" ) && false !== strpos( $b['message'], 'Sam&#039;s Reef &amp; Fin Sticker' ) && false === strpos( $b['message'], '&amp;amp;' ), "{$name}: an apostrophe and an ampersand read right in both parts; the deleted product is still named" );
+    }
+
+    e2e_final_scan( $l, 1 );
+    e2e( 2 === count( e2e_mail_to( $to ) ), "{$name}: a later scan of the same letter: no third email" );
+    e2e_hours_pass( $l, 26 );
+    e2e( 'likely_delivered' === FST_Shipment::get( $l->shipment_id )->status && 'completed' === wc_get_order( $o->get_id() )->get_status(), "{$name}: a day later the order is Completed" );
+    e2e( 2 === count( e2e_mail_to( $to ) ), "{$name}: exactly two customer emails in all, from the whole site" );
+    FST_Letters::run_cron();
+    e2e( 2 === count( e2e_mail_to( $to ) ), "{$name}: and none on later cron runs" );
+}
+
+// A Resend makes a new letter, which gets its own two.
+$rs = FST_Letters::resend( $l->id );
+FST_Letters::record_print( $rs );
+FST_Letters::mark_mailed( $rs->id );
+e2e_final_scan( $rs, 2 );
+e2e( 4 === count( e2e_mail_to( $to ) ) && 'completed' === wc_get_order( $o->get_id() )->get_status(), 'a Resend on the Completed order: the new letter sends its own two emails, the order stays Completed' );
+
+// No final local scan: one email only; the 10 days are a setting.
+list( $o, , ) = e2e_named_order( array( array( 'Blue Tang Sticker', 1, 'sticker', false ) ) );
+$to = $o->get_billing_email();
+$l  = FST_Letters::get_or_create_for_order( $o );
+FST_Letters::record_print( $l );
+FST_Letters::mark_mailed( $l->id, $ago( 9.9 ) );
+FST_Shipment::update( $l->shipment_id, array( 'last_checked' => null ) );
+FST_Letters::run_cron();
+e2e( 'shipped' === wc_get_order( $o->get_id() )->get_status(), 'no scans, mailed 9.9 days ago: still Shipped' );
+$s = get_option( 'fst_letter_settings' );
+$s['delivered_no_scan_days'] = 12;
+update_option( 'fst_letter_settings', $s );
+FST_Letters::update( $l->id, array( 'mailed_at' => $ago( 10.5 ) ) );
+FST_Letters::run_cron();
+e2e( 'shipped' === wc_get_order( $o->get_id() )->get_status(), 'the setting at 12 days: mailed 10.5 days ago is not delivered yet' );
+unset( $s['delivered_no_scan_days'] );
+update_option( 'fst_letter_settings', $s );
+FST_Letters::run_cron();
+e2e( 'completed' === wc_get_order( $o->get_id() )->get_status(), 'back at the default (10): mailed 10.5 days ago counts, the order is Completed' );
+$mail = e2e_mail_to( $to );
+e2e( 1 === count( $mail ) && 0 === strpos( $mail[0]['subject'], "We've mailed" ), 'a letter with no final local scan: one customer email in all ("we\'ve mailed"), nothing about a post office, no "Completed order" email' );
+
+// The owner completing a sticker-only order by hand still sends WooCommerce's email.
+list( $o, , ) = e2e_named_order( array( array( 'Blue Tang Sticker', 1, 'sticker', false ) ) );
+$to = $o->get_billing_email();
+$l  = FST_Letters::get_or_create_for_order( $o );
+FST_Letters::record_print( $l );
+wc_get_order( $o->get_id() )->update_status( 'completed', 'by hand', true );
+e2e( ( $wc_completed_on ? 1 : 0 ) === count( e2e_mail_to( $to ) ), 'the owner sets a sticker-only order Completed by hand: WooCommerce\'s own email goes as always (' . ( $wc_completed_on ? 'on' : 'off' ) . ' on this site)' );
+
+// Medication + sticker: the supplier's tracking number is added the usual way.
+update_option( 'fst_status_actions', array(
+    'in_transit' => array( 'email_customer' => true, 'email_admin' => false, 'order_status' => '' ),
+    'delivered'  => array( 'email_customer' => true, 'email_admin' => false, 'order_status' => 'completed' ),
+) );
+foreach ( array( 'letter first, medication line ticked' => array( true, false ), 'tracking first, every line ticked' => array( false, true ) ) as $name => $how ) {
+    list( $o, $item_ids, ) = e2e_named_order( array( array( 'Invented Medication 100 g', 1, 'other', false ), array( 'Blue Tang Sticker', 1, 'sticker', false ) ) );
+    $to   = $o->get_billing_email();
+    $id   = $o->get_id();
+    $tick = $how[1] ? $item_ids : array( $item_ids[0] );
+    if ( $how[0] ) {
+        $l = FST_Letters::get_or_create_for_order( $o );
+        FST_Letters::record_print( $l );
+        e2e( 'processing' === wc_get_order( $id )->get_status(), "{$name}: letter printed, the medication has no tracking number yet: Processing" );
+        $notes = implode( ' | ', wp_list_pluck( wc_get_order_notes( array( 'order_id' => $id ) ), 'content' ) );
+        e2e( false !== strpos( $notes, 'will be marked Shipped when the rest of the order has a tracking number' ), "{$name}: the note says so in plain words" );
+    }
+    $added = FST()->order->add_tracking( array( 'order_id' => $id, 'tracking_number' => '1ZE2EMED' . str_pad( (string) $id, 10, '0', STR_PAD_LEFT ), 'carrier' => 'ups', 'line_item_ids' => $tick ) );
+    e2e( ! is_wp_error( $added ), "{$name}: the supplier's tracking number is added" . ( is_wp_error( $added ) ? ': ' . $added->get_error_message() : '' ) );
+    if ( ! $how[0] ) {
+        $l = FST_Letters::get_or_create_for_order( wc_get_order( $id ) );
+        FST_Letters::record_print( $l );
+    }
+    e2e( 'shipped' === wc_get_order( $id )->get_status(), "{$name}: letter printed and tracking number on the order: Shipped" );
+    $pkg = null;
+    foreach ( FST_Shipment::without_letters( FST_Shipment::get_by_order( $id ) ) as $row ) {
+        $pkg = $row;
+    }
+    FST_Shipment::update( $pkg->id, array( 'status' => 'in_transit' ) );
+    FST()->tracker->process_status_change_external( FST_Shipment::get( $pkg->id ), 'unknown', 'in_transit' );
+    FST_Letters::mark_mailed( $l->id );
+    FST_Shipment::update( $pkg->id, array( 'status' => 'delivered', 'delivered_date' => current_time( 'mysql' ) ) );
+    FST()->tracker->process_status_change_external( FST_Shipment::get( $pkg->id ), 'in_transit', 'delivered' );
+    e2e( 'shipped' === wc_get_order( $id )->get_status(), "{$name}: package delivered, the letter still in the mail: stays Shipped" );
+    e2e( 3 === count( e2e_mail_to( $to ) ), "{$name}: so far three emails (package shipped, letter mailed, package delivered)" );
+    e2e_final_scan( $l, 2 );
+    e2e( 'shipped' === wc_get_order( $id )->get_status() && 4 === count( e2e_mail_to( $to ) ), "{$name}: the final local scan sends the fourth email; still Shipped" );
+    e2e_hours_pass( $l, 26 );
+    e2e( 'completed' === wc_get_order( $id )->get_status(), "{$name}: 24 hours after the final local scan: Completed" );
+    $subjects = wp_list_pluck( e2e_mail_to( $to ), 'subject' );
+    e2e( 2 === count( preg_grep( '/mailed your Blue Tang Sticker|post office has your Blue Tang Sticker/', $subjects ) ) && 2 === count( preg_grep( '/order #' . $id . '/', $subjects ) ), "{$name}: the package's two emails and the letter's two" );
+    e2e( 4 + ( $wc_completed_on ? 1 : 0 ) === count( $subjects ), "{$name}: " . ( $wc_completed_on ? 'plus WooCommerce\'s "Completed order" email once, as a plain package order gets it (5 in all)' : 'four customer emails in all (WooCommerce\'s "Completed order" email is off on this site)' ) );
+    FST_Letters::run_cron();
+    e2e( count( $subjects ) === count( e2e_mail_to( $to ) ), "{$name}: nothing more on a later cron run" );
+}
 
 echo $GLOBALS['e2e_fail'] ? "\n{$GLOBALS['e2e_fail']} FAILED\n" : "\nALL PASSED\n";

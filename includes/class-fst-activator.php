@@ -224,6 +224,8 @@ class FST_Activator {
             scan_count int(11) NOT NULL DEFAULT 0,
             final_scan_at datetime DEFAULT NULL,
             delivered_counted_at datetime DEFAULT NULL,
+            mailed_emailed_at datetime DEFAULT NULL,
+            local_emailed_at datetime DEFAULT NULL,
             flag varchar(20) NOT NULL DEFAULT '',
             flagged_at datetime DEFAULT NULL,
             flag_dismissed tinyint(1) NOT NULL DEFAULT 0,

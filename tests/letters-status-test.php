@@ -148,7 +148,7 @@ $s = fst_st_ship( 820, 'IMB820', 'usps_letter', array( 822 ), 'label_created' );
 $l = fst_st_letter( $s, 820 );
 fst_st_call( 'FST_Letters', 'record_print', array( $l ) );
 fst_assert_same( 'processing', $o->get_status(), 'medication not covered by any shipment: the status is left alone' );
-fst_assert_same( 1, preg_match( '/sticker letter.*printed.*not marked shipped/i', fst_st_last_note( $o ) ), '... with a short note: sticker letter printed, other items not marked shipped yet' );
+fst_assert_same( 1, preg_match( '/sticker letter.*printed.*will be marked Shipped when the rest of the order has a tracking number/i', fst_st_last_note( $o ) ), '... with a note: sticker letter printed, Shipped when the rest of the order has a tracking number' );
 
 // Fish in a box already + the sticker by letter: everything covered.
 $o = fst_st_order( 830, array( 831 => 'fish', 832 => 'sticker' ) );

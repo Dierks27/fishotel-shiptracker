@@ -42,6 +42,9 @@ $fst_test_orders = array();
 /** @var array filter name => callable( $value, ...$args ) run by apply_filters(). */
 $fst_test_filters = array();
 
+/** @var array product id => object with get_image_id(); a product id not listed is a deleted product. */
+$fst_test_products = array();
+
 /** @var int What get_current_user_id() returns. */
 $fst_test_user_id = 7;
 
@@ -157,12 +160,14 @@ class FST_Test_Order_Item {
     private $meta;
     private $product_id;
     private $variation_id;
+    private $name;
 
-    public function __construct( $quantity = 1, array $meta = array(), $product_id = 0, $variation_id = 0 ) {
+    public function __construct( $quantity = 1, array $meta = array(), $product_id = 0, $variation_id = 0, $name = 'Item' ) {
         $this->quantity     = $quantity;
         $this->meta         = $meta;
         $this->product_id   = (int) $product_id;
         $this->variation_id = (int) $variation_id;
+        $this->name         = (string) $name;
     }
 
     public function get_meta( $key, $single = true ) {
@@ -178,11 +183,20 @@ class FST_Test_Order_Item {
     }
 
     public function get_name() {
-        return 'Item';
+        return $this->name;
     }
 
     public function get_quantity() {
         return $this->quantity;
+    }
+
+    /**
+     * The product as it is today: an entry of $fst_test_products (product
+     * id => object with get_image_id()), or false for a deleted product.
+     */
+    public function get_product() {
+        global $fst_test_products;
+        return isset( $fst_test_products[ $this->product_id ] ) ? $fst_test_products[ $this->product_id ] : false;
     }
 }
 
@@ -204,6 +218,24 @@ class WC_Order {
 
     /** @var array item id => array( product id, variation id ). */
     public $item_products = array();
+
+    /** @var array item id => the line's name as on the order. */
+    public $item_names = array();
+
+    /** @var string The customer's first name and e-mail address. */
+    public $billing_first_name = '';
+    public $billing_email      = '';
+
+    /** @var callable|null Called by save() with the order, so a test can look at the moment a status change is saved. */
+    public static $on_save = null;
+
+    public function get_billing_first_name() {
+        return $this->billing_first_name;
+    }
+
+    public function get_billing_email() {
+        return $this->billing_email;
+    }
 
     public function __construct( $id, array $item_ids = array(), array $meta = array(), $status = 'processing' ) {
         $this->id       = (int) $id;
@@ -239,7 +271,8 @@ class WC_Order {
                 isset( $this->quantities[ $item_id ] ) ? $this->quantities[ $item_id ] : 1,
                 isset( $this->item_meta[ $item_id ] ) ? $this->item_meta[ $item_id ] : array(),
                 isset( $this->item_products[ $item_id ] ) ? $this->item_products[ $item_id ][0] : 0,
-                isset( $this->item_products[ $item_id ] ) ? $this->item_products[ $item_id ][1] : 0
+                isset( $this->item_products[ $item_id ] ) ? $this->item_products[ $item_id ][1] : 0,
+                isset( $this->item_names[ $item_id ] ) ? $this->item_names[ $item_id ] : 'Item'
             );
         }
         return $items;
@@ -275,6 +308,9 @@ class WC_Order {
 
     public function save() {
         $this->saves++;
+        if ( self::$on_save ) {
+            call_user_func( self::$on_save, $this );
+        }
         return $this->id;
     }
 }

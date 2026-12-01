@@ -368,11 +368,18 @@ class FST_Tracker {
 
     /**
      * Auto-Complete for an order whose USPS letter now counts as delivered
-     * (24 hours after its final local scan, or 7 days after mailing with no
-     * scan there; FST_Letters::count_delivered(), from cron). The package rule, unchanged: "Auto-Complete Orders" on,
-     * the order not refunded / cancelled / failed, and EVERY line in a
-     * delivered shipment (boxes delivered, letters past their 24 hours).
-     * For a letter only a Processing or Shipped order is completed.
+     * (24 hours after its final local scan, or 10 days after mailing with
+     * no scan there; FST_Letters::count_delivered(), from cron). The
+     * package rule, unchanged: "Auto-Complete Orders" on, the order not
+     * refunded / cancelled / failed, and EVERY line in a delivered
+     * shipment (boxes delivered, letters past their 24 hours). For a
+     * letter only a Processing or Shipped order is completed.
+     *
+     * The change goes through FST_Letters::quietly(): on an order whose
+     * every shipment is a letter, WooCommerce's "Completed order" e-mail
+     * is held back for this change (the customer already has the letter's
+     * own two e-mails); an order that also has a package gets it as any
+     * package order does.
      *
      * @param object $shipment The letter's shipment row.
      * @return string completed | partial | off | status | closed | no_order
@@ -394,16 +401,18 @@ class FST_Tracker {
         }
 
         if ( $this->is_order_fully_delivered( $order ) ) {
-            $order->update_status(
-                'completed',
-                sprintf( 'ShipTracker: every item delivered (the letter counts as delivered %s) — order auto-completed.', $why )
-            );
+            FST_Letters::quietly( $order, static function () use ( $order, $why ) {
+                $order->update_status(
+                    'completed',
+                    sprintf( 'ShipTracker: every item delivered (the letter counts as delivered %s) — order auto-completed.', $why )
+                );
+            } );
             $this->log( sprintf( 'Order %d auto-completed: letter %s counts as delivered', $shipment->order_id, $shipment->tracking_number ) );
             return 'completed';
         }
 
         $order->add_order_note(
-            sprintf( 'ShipTracker: the letter counts as delivered now (%s). Other items on this order are not delivered yet, so the order was not completed.', $why ),
+            sprintf( 'ShipTracker: the letter counts as delivered now (%s). The order will be completed when the rest of the order is delivered too.', $why ),
             false
         );
         return 'partial';
@@ -582,10 +591,12 @@ class FST_Tracker {
      * line_item_ids is treated as covering ALL items on its order.
      *
      * A USPS letter (usps_letter) has no "delivered" scan: it counts as
-     * delivered 24 hours after its final local scan
-     * (FST_Letters::shipment_counts_as_delivered()), and then covers only
-     * the lines it lists (its order's sticker lines) — a letter never
-     * stands for the whole order.
+     * delivered 24 hours after its final local scan, or 10 days after it
+     * was mailed with no such scan (FST_Letters::shipment_delivery_state()),
+     * and then covers only the lines it lists (its order's sticker lines)
+     * — a letter never stands for the whole order. While the letter in
+     * use does not count yet, its lines are not delivered, even when a
+     * delivered box lists them too.
      *
      * @param WC_Order $order
      * @return bool
@@ -596,17 +607,24 @@ class FST_Tracker {
             return true;
         }
 
-        $shipments     = FST_Shipment::get_by_order( $order->get_id() );
-        $delivered_ids = array();
+        $shipments      = FST_Shipment::get_by_order( $order->get_id() );
+        $delivered_ids  = array(); // Lines in a delivered box.
+        $letter_ids     = array(); // Lines in a letter that counts as delivered.
+        $letter_pending = array(); // Lines in the letter in use that does not count yet.
 
         foreach ( $shipments as $s ) {
             if ( FST_Shipment::is_letter( $s ) ) {
-                if ( ! class_exists( 'FST_Letters' ) || ! FST_Letters::shipment_counts_as_delivered( $s ) || empty( $s->line_item_ids ) ) {
+                $state = class_exists( 'FST_Letters' ) ? FST_Letters::shipment_delivery_state( $s ) : 'none';
+                if ( 'none' === $state || empty( $s->line_item_ids ) ) {
                     continue;
                 }
                 $ids = json_decode( $s->line_item_ids, true );
                 if ( is_array( $ids ) ) {
-                    $delivered_ids = array_merge( $delivered_ids, array_map( 'absint', $ids ) );
+                    if ( 'delivered' === $state ) {
+                        $letter_ids = array_merge( $letter_ids, array_map( 'absint', $ids ) );
+                    } else {
+                        $letter_pending = array_merge( $letter_pending, array_map( 'absint', $ids ) );
+                    }
                 }
                 continue;
             }
@@ -615,7 +633,8 @@ class FST_Tracker {
             }
             if ( empty( $s->line_item_ids ) ) {
                 // Delivered shipment with no item scope = covers everything.
-                return true;
+                $delivered_ids = array_merge( $delivered_ids, $order_item_ids );
+                continue;
             }
             $ids = json_decode( $s->line_item_ids, true );
             if ( is_array( $ids ) ) {
@@ -623,8 +642,14 @@ class FST_Tracker {
             }
         }
 
-        $delivered_ids = array_unique( $delivered_ids );
-        $undelivered   = array_diff( $order_item_ids, $delivered_ids );
+        // A line that travels in a letter is delivered when the letter is,
+        // whatever a box says about it: a supplier's package added with
+        // every line ticked (or with no item list) lists the sticker line
+        // too, but the sticker is in the envelope. Without a letter in
+        // use on the order nothing changes for boxes.
+        $letter_pending = array_diff( array_unique( $letter_pending ), $letter_ids );
+        $delivered_ids  = array_unique( array_merge( array_diff( $delivered_ids, $letter_pending ), $letter_ids ) );
+        $undelivered    = array_diff( $order_item_ids, $delivered_ids );
 
         return empty( $undelivered );
     }
