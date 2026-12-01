@@ -32,7 +32,14 @@
  *    code and is removed, also when the OLD activation code wrote it
  *    during the update to this version; the database step to 1.5.0 still
  *    runs afterwards;
- *  - the request the settings button makes, and cancelling it.
+ *  - the request the settings button makes, and cancelling it;
+ *  - the reviews of 1 Dec: a failed update on update.php ends active
+ *    although WordPress kept a plugin list from while the folder was in
+ *    its backup; an unwritable plugins folder is refused before anything
+ *    is touched; the rename happens in upgrader_source_selection; the
+ *    updater is created before the WooCommerce check; Deactivate takes
+ *    the update offer away; the settings button's own checks; what the
+ *    settings cell and the details window say.
  *
  * The test loads whatever the code under test has, so it can be run
  * against an older commit to see what fails there.
@@ -143,6 +150,7 @@ $fst_t = array(
     'easypost_keys'   => true,
     'redirects'       => array(),
     'can'             => true,
+    'plugins_cache'   => null,
 );
 
 class WP_Error {
@@ -279,6 +287,20 @@ function delete_site_transient( $key ) {
     return delete_transient( 'site:' . $key );
 }
 
+/** As WordPress: the value goes through pre_set_site_transient_<name> before it is stored. */
+function set_site_transient( $key, $value, $ttl = 0 ) {
+    $value = apply_filters( 'pre_set_site_transient_' . $key, $value, $key );
+    return set_transient( 'site:' . $key, $value, $ttl );
+}
+
+function _n( $single, $plural, $number, $domain = 'default' ) {
+    return 1 === (int) $number ? $single : $plural;
+}
+
+function date_i18n( $format, $timestamp = false ) {
+    return gmdate( $format, false === $timestamp ? time() : (int) $timestamp );
+}
+
 function wp_update_plugins() {
     $GLOBALS['fst_t']['wp_update_plugins'] = 1 + ( isset( $GLOBALS['fst_t']['wp_update_plugins'] ) ? $GLOBALS['fst_t']['wp_update_plugins'] : 0 );
     // As WordPress: it stores the transient, which is when the plugin's check runs.
@@ -320,13 +342,53 @@ function is_plugin_active_for_network( $plugin ) {
 }
 
 /**
- * As WordPress's activate_plugin(): nothing when the plugin is active
- * already; the activation hook runs unless $silent.
+ * As WordPress's get_plugins(): the plugins in wp-content/plugins, read
+ * once and then kept for the rest of the request (WordPress keeps the list
+ * in its object cache, group 'plugins', until wp_clean_plugins_cache()).
+ */
+function get_plugins( $plugin_folder = '' ) {
+    if ( is_array( $GLOBALS['fst_t']['plugins_cache'] ) ) {
+        return $GLOBALS['fst_t']['plugins_cache'];
+    }
+    $list = array();
+    foreach ( (array) glob( WP_PLUGIN_DIR . '/*/*.php' ) as $file ) {
+        $data = get_plugin_data( $file );
+        if ( '' !== $data['Name'] ) {
+            $list[ basename( dirname( $file ) ) . '/' . basename( $file ) ] = $data;
+        }
+    }
+    $GLOBALS['fst_t']['plugins_cache'] = $list;
+    return $list;
+}
+
+function wp_cache_delete( $key, $group = '' ) {
+    if ( 'plugins' === $key && 'plugins' === $group ) {
+        $GLOBALS['fst_t']['plugins_cache'] = null;
+    }
+    return true;
+}
+
+function wp_clean_plugins_cache( $clear_update_cache = true ) {
+    if ( $clear_update_cache ) {
+        delete_site_transient( 'update_plugins' );
+    }
+    wp_cache_delete( 'plugins', 'plugins' );
+}
+
+/**
+ * As WordPress's activate_plugin(): validate_plugin() first (the file
+ * must be there AND in the list get_plugins() gives, which may be the
+ * list kept from earlier in the request); nothing when the plugin is
+ * active already; the activation hook runs unless $silent.
  */
 function activate_plugin( $plugin, $redirect = '', $network_wide = false, $silent = false ) {
     $GLOBALS['fst_t']['activate_calls'][] = array( 'plugin' => $plugin, 'silent' => (bool) $silent );
     if ( ! file_exists( WP_PLUGIN_DIR . '/' . $plugin ) ) {
         return new WP_Error( 'plugin_not_found', 'Plugin file does not exist.' );
+    }
+    $installed = get_plugins();
+    if ( ! isset( $installed[ $plugin ] ) ) {
+        return new WP_Error( 'no_plugin_header', 'The plugin does not have a valid header.' );
     }
     if ( is_plugin_active( $plugin ) ) {
         return null;
@@ -463,6 +525,11 @@ class FST_Test_Filesystem {
     public function get_contents( $path ) {
         return is_file( $path ) ? file_get_contents( $path ) : false;
     }
+    /** @var string[] Folders that cannot be written (a host where plugins/ belongs to another user). */
+    public $unwritable = array();
+    public function is_writable( $path ) {
+        return file_exists( $path ) && ! in_array( rtrim( $path, '/' ), $this->unwritable, true );
+    }
     public function move( $from, $to, $overwrite = false ) {
         $this->moves[] = array( $from, $to );
         if ( $this->refuse_moves ) {
@@ -510,7 +577,10 @@ class FST_Shipment {
         return array();
     }
     public static function get_active_for_easypost_backfill() {
-        return array( (object) array( 'id' => 1 ), (object) array( 'id' => 2 ) );
+        return isset( $GLOBALS['fst_t']['backfill_rows'] ) ? $GLOBALS['fst_t']['backfill_rows'] : array(
+            (object) array( 'id' => 1, 'status' => 'in_transit', 'created_at' => '2026-11-20 10:00:00' ),
+            (object) array( 'id' => 2, 'status' => 'unknown', 'created_at' => '2025-03-02 09:00:00' ),
+        );
     }
 }
 
@@ -598,8 +668,19 @@ function fst_plugin_folders() {
  *                           active (bool), refuse_moves (bool), undo_rename
  *                           (another filter renames the folder back),
  *                           refuse_late_moves (moves fail from then on),
- *                           plugin (the plugin WordPress is updating).
- * @return array State afterwards.
+ *                           plugin (the plugin WordPress is updating),
+ *                           list_cached (something on the page reads the
+ *                           plugin list while the installed folder is in
+ *                           the temporary backup, so WordPress keeps a list
+ *                           without the plugin), fail_after_backup (the
+ *                           install fails after the backup was made: a
+ *                           full disk, a copy that stops half way),
+ *                           plugins_unwritable (wp-content/plugins cannot
+ *                           be written, its subfolders can).
+ * @return array State afterwards: also 'selected' (the folder name
+ *               upgrader_source_selection gave back) and 'stage' (where
+ *               the update stopped: pre_install, source_selection,
+ *               install, post_install).
  */
 function fst_replay_update( $route, array $args = array() ) {
     global $wp_filesystem, $fst_t;
@@ -615,6 +696,9 @@ function fst_replay_update( $route, array $args = array() ) {
         'undo_rename'       => false,
         'refuse_late_moves' => false,
         'plugin'            => null,
+        'list_cached'       => false,
+        'fail_after_backup' => false,
+        'plugins_unwritable' => false,
     ), $args );
 
     // A clean site: the installed plugin, an unrelated plugin, no leftovers.
@@ -629,7 +713,11 @@ function fst_replay_update( $route, array $args = array() ) {
     $fst_t['active']          = $args['active'] ? array( $slug, 'another-plugin/another-plugin.php' ) : array( 'another-plugin/another-plugin.php' );
     $fst_t['activate_calls']  = array();
     $fst_t['activation_runs'] = 0;
+    $fst_t['plugins_cache']   = null;
     $wp_filesystem            = new FST_Test_Filesystem();
+    if ( $args['plugins_unwritable'] ) {
+        $wp_filesystem->unwritable = array( WP_PLUGIN_DIR );
+    }
 
     // The running (installed) plugin registers its updater on plugins_loaded.
     new FST_Updater( array(
@@ -681,12 +769,35 @@ function fst_replay_update( $route, array $args = array() ) {
         }, 20, 1 );
     }
 
-    $state  = array( 'error' => '' );
+    $state  = array( 'error' => '', 'selected' => '', 'stage' => '' );
     $backup = WP_CONTENT_DIR . '/upgrade-temp-backup/plugins/' . $folder;
     $result = apply_filters( 'upgrader_pre_install', true, $hook_extra );
+    if ( is_wp_error( $result ) ) {
+        $state['stage'] = 'pre_install';
+    }
 
     if ( ! is_wp_error( $result ) ) {
         $result = apply_filters( 'upgrader_source_selection', $source, $working, new stdClass(), $hook_extra );
+        if ( is_wp_error( $result ) ) {
+            $state['stage'] = 'source_selection';
+        } else {
+            $state['selected'] = basename( rtrim( $result, '/' ) );
+        }
+    }
+
+    if ( ! is_wp_error( $result ) && $args['plugins_unwritable'] ) {
+        // As WordPress 7.1 on such a host: the folder cannot be renamed into
+        // the backup, so it is copied there and emptied; removing it then
+        // fails ("Could not remove the old plugin"), putting it back fails
+        // too, and the backup is deleted at the end of the request anyway.
+        mkdir( dirname( $backup ), 0777, true );
+        rename( WP_PLUGIN_DIR . '/' . $folder, $backup );
+        mkdir( WP_PLUGIN_DIR . '/' . $folder );
+        $result         = new WP_Error( 'remove_old_failed', 'Could not remove the old plugin.' );
+        $state['stage'] = 'install';
+        add_action( 'shutdown', function () use ( $backup ) {
+            fst_rmdir( $backup );
+        }, 100, 0 );
     }
 
     if ( ! is_wp_error( $result ) ) {
@@ -694,6 +805,17 @@ function fst_replay_update( $route, array $args = array() ) {
         // The installed folder goes to the temporary backup.
         mkdir( dirname( $backup ), 0777, true );
         rename( WP_PLUGIN_DIR . '/' . $folder, $backup );
+        if ( $args['list_cached'] ) {
+            get_plugins();
+        }
+    }
+
+    if ( ! is_wp_error( $result ) && $args['fail_after_backup'] ) {
+        $result         = new WP_Error( 'remove_old_failed', 'Could not remove the old plugin.' );
+        $state['stage'] = 'install';
+    }
+
+    if ( ! is_wp_error( $result ) ) {
         // The unzipped folder goes into wp-content/plugins under its own name.
         $name        = basename( rtrim( $source, '/' ) );
         $destination = WP_PLUGIN_DIR . '/' . $name . '/';
@@ -712,6 +834,9 @@ function fst_replay_update( $route, array $args = array() ) {
         );
         $response = apply_filters( 'upgrader_post_install', true, $hook_extra, $install );
         $result   = is_wp_error( $response ) ? $response : $install;
+        if ( is_wp_error( $response ) ) {
+            $state['stage'] = 'post_install';
+        }
     }
 
     $result = apply_filters( 'upgrader_install_package_result', $result, $hook_extra );
@@ -719,8 +844,9 @@ function fst_replay_update( $route, array $args = array() ) {
     if ( is_wp_error( $result ) ) {
         $state['error'] = $result->get_error_code();
         // WordPress puts the backup back at shutdown, priority 10.
-        add_action( 'shutdown', function () use ( $backup, $folder ) {
-            if ( is_dir( $backup ) ) {
+        add_action( 'shutdown', function () use ( $backup, $folder, $args ) {
+            // (On the unwritable folder this fails: the empty folder cannot be removed.)
+            if ( is_dir( $backup ) && ! $args['plugins_unwritable'] ) {
                 fst_rmdir( WP_PLUGIN_DIR . '/' . $folder );
                 rename( $backup, WP_PLUGIN_DIR . '/' . $folder );
             }
@@ -790,6 +916,38 @@ fst_assert( '' === $s['error'] && $fst_two_folders === $s['folders'] && '1.10.2'
 $s = fst_replay_update( 'upgrade', array( 'undo_rename' => true, 'refuse_late_moves' => true ) );
 fst_assert( '' !== $s['error'] && $fst_two_folders === $s['folders'] && '1.10.1' === $s['version'] && $s['kept'] && $s['active'] && 0 === $s['hook'], '... and when that move fails too: no second copy, the previous version is back, active, no activation hook' );
 
+// The rename itself happens in upgrader_source_selection, before WordPress
+// touches the installed plugin (not only in the safety net after it).
+foreach ( array( 'upgrade', 'bulk', 'cron' ) as $route ) {
+    $s = fst_replay_update( $route );
+    fst_assert_same( 'fishotel-shiptracker', $s['selected'], "$route: the downloaded folder already has the plugin's folder name when WordPress installs it (upgrader_source_selection)" );
+}
+foreach ( array( 'upgrade', 'bulk' ) as $route ) {
+    $s = fst_replay_update( $route, array( 'refuse_moves' => true ) );
+    fst_assert_same( 'source_selection', $s['stage'], "$route: a rename that fails stops the update right there, before WordPress makes its backup" );
+}
+
+// Review of 1 Dec, finding 1: WordPress kept a plugin list from while the
+// folder was in its temporary backup, so activate_plugin() said "no valid
+// header" and the plugin stayed switched off.
+$s = fst_replay_update( 'upgrade', array( 'fail_after_backup' => true, 'list_cached' => true ) );
+fst_assert( '' !== $s['error'] && '1.10.1' === $s['version'] && $s['kept'] && $fst_two_folders === $s['folders'], 'update.php: the install fails AFTER the backup was made: the installed version is put back' );
+fst_assert( true === $s['active'] && 0 === $s['hook'], '... and is active again, without the activation hook, although WordPress kept a plugin list from while the folder was away' );
+$s = fst_replay_update( 'upgrade', array( 'list_cached' => true ) );
+fst_assert( '' === $s['error'] && '1.10.2' === $s['version'] && true === $s['active'] && 0 === $s['hook'], 'update.php with that kept list and a good download: updated and active again, no activation hook' );
+foreach ( array( 'bulk', 'cron' ) as $route ) {
+    $s = fst_replay_update( $route, array( 'fail_after_backup' => true, 'list_cached' => true ) );
+    fst_assert( '1.10.1' === $s['version'] && true === $s['active'] && 0 === $s['hook'], "$route: the same failure: the installed version is back and still active" );
+}
+
+// Review of 1 Dec, finding 2: wp-content/plugins cannot be written. WordPress
+// would empty the plugin's folder, fail, and delete its own backup.
+foreach ( array( 'upgrade', 'bulk' ) as $route ) {
+    $s = fst_replay_update( $route, array( 'plugins_unwritable' => true ) );
+    fst_assert( '' !== $s['error'] && 'source_selection' === $s['stage'], "$route: wp-content/plugins cannot be written: the update is refused before anything is touched" );
+    fst_assert( '1.10.1' === $s['version'] && $s['kept'] && true === $s['active'] && 0 === $s['hook'], '... every file of the installed version is still there, and it is active' );
+}
+
 $s = fst_replay_update( 'upgrade', array( 'zip_main' => '' ) );
 fst_assert( '' !== $s['error'] && '1.10.1' === $s['version'] && $s['active'] && 0 === $s['hook'] && $fst_two_folders === $s['folders'], 'a download that is not this plugin (no fishotel-shiptracker.php in it) is refused; the installed version stays, active' );
 
@@ -833,6 +991,48 @@ foreach ( $calls[1] as $call_args ) {
     }
 }
 fst_assert_same( 0, $loud, 'every activate_plugin() call in the updater passes "silent" (the activation hook cannot run from it)' );
+
+// The updater must exist whenever ShipTracker is active, also while
+// WooCommerce is off (review of 1 Dec, finding 3): otherwise WordPress
+// installs GitHub's folder under its own name.
+$init_body = '';
+if ( preg_match( '/public function init\(\) \{(.*?)\n    \}/s', $fst_main_source, $m ) ) {
+    $init_body = $m[1];
+}
+fst_assert_same( 1, preg_match_all( '/^\s*new FST_Updater\s*\(/m', $fst_main_source ), 'the main file creates the updater, once, as a statement of its own (nothing can skip it)' );
+$updater_at = preg_match( '/^\s*new FST_Updater\(/m', $init_body, $m, PREG_OFFSET_CAPTURE ) ? $m[0][1] : false;
+$wc_at      = strpos( $init_body, "class_exists( 'WooCommerce' )" );
+fst_assert( false !== $updater_at && false !== $wc_at && $updater_at < $wc_at, '... on every page load, BEFORE the WooCommerce check (FisHotel_ShipTracker::init)' );
+$require_at = strpos( $fst_main_source, "require_once FST_PLUGIN_DIR . 'includes/class-fst-updater.php'" );
+$ctor_body  = preg_match( '/private function __construct\(\) \{(.*?)\n    \}/s', $fst_main_source, $m ) ? $m[1] : '';
+fst_assert( false !== strpos( $ctor_body, "includes/class-fst-updater.php'" ) || ( false !== $require_at && false !== strpos( $init_body, "includes/class-fst-updater.php'" ) && strpos( $init_body, "includes/class-fst-updater.php'" ) < $updater_at ), '... with its file loaded before that' );
+
+echo "\nDeactivate takes the update offer away\n";
+
+// Deactivate: the plugin's code is not loaded any more, so no folder fix
+// would run. An offer left in WordPress's list would install GitHub's
+// folder beside the plugin.
+fst_rmdir( WP_CONTENT_DIR );
+mkdir( WP_PLUGIN_DIR, 0777, true );
+fst_write_plugin( WP_PLUGIN_DIR . '/fishotel-shiptracker', '1.10.1' );
+$fst_t['hooks']       = array();
+$fst_t['transients']  = array();
+$fst_t['http']        = array();
+$fst_t['http_answer'] = array( 'code' => 200, 'body' => "<?php\n/**\n * Plugin Name: FisHotel ShipTracker\n * Version: 1.10.2\n */\n" );
+new FST_Updater( array( 'slug' => FST_PLUGIN_BASENAME, 'repo' => 'example-owner/fishotel-shiptracker', 'version' => '1.10.1', 'plugin_file' => WP_PLUGIN_DIR . '/' . FST_PLUGIN_BASENAME ) );
+$offer           = new stdClass();
+$offer->checked  = array( FST_PLUGIN_BASENAME => '1.10.1', 'another-plugin/another-plugin.php' => '3.0.0' );
+$offer->response = array( 'another-plugin/another-plugin.php' => (object) array( 'new_version' => '3.1.0' ) );
+set_site_transient( 'update_plugins', $offer );
+$offer = get_site_transient( 'update_plugins' );
+fst_assert( isset( $offer->response[ FST_PLUGIN_BASENAME ] ), 'while active, 1.10.2 on main is offered' );
+do_action( 'deactivate_' . FST_PLUGIN_BASENAME, false );
+$offer = get_site_transient( 'update_plugins' );
+fst_assert( is_object( $offer ) && ! isset( $offer->response[ FST_PLUGIN_BASENAME ] ), 'pressing Deactivate removes the offer from WordPress\'s update list' );
+fst_assert( is_object( $offer ) && isset( $offer->response['another-plugin/another-plugin.php'] ), '... and leaves other plugins\' offers alone' );
+set_site_transient( 'update_plugins', $offer );
+$offer = get_site_transient( 'update_plugins' );
+fst_assert( ! isset( $offer->response[ FST_PLUGIN_BASENAME ] ), '... and it does not come back when WordPress saves the list again in the same request' );
 
 // ---------------------------------------------------------------------------
 // 2. The update check.
@@ -1054,6 +1254,40 @@ if ( $fst_has_request_class ) {
 } else {
     fst_assert( false, 'the request class is missing (includes/class-fst-backfill-request.php)' );
 }
+
+// The settings button's own checks (AJAX fst_easypost_backfill).
+$ajax_body = preg_match( '/public function ajax_easypost_backfill\(\) \{(.*?)\n    \}/s', $fst_main_source, $m ) ? $m[1] : '';
+$first_act = min( array_filter( array( strpos( $ajax_body, 'FST_Backfill_Request::make(' ), strpos( $ajax_body, 'FST_Backfill_Request::cancel(' ) ), 'is_int' ) ?: array( 0 ) );
+$nonce_at  = strpos( $ajax_body, "check_ajax_referer( 'fst_nonce', 'nonce' )" );
+$cap_at    = strpos( $ajax_body, "current_user_can( 'manage_woocommerce' )" );
+fst_assert( false !== $nonce_at && $nonce_at < $first_act, 'the settings button checks its security code before it asks for or cancels anything' );
+fst_assert( false !== $cap_at && $cap_at < $first_act && preg_match( "/current_user_can\( 'manage_woocommerce' \) \)\s*\{\s*wp_send_json_error/", $ajax_body ), '... and that the user may manage the shop (else it stops)' );
+fst_assert( false === strpos( $ajax_body, 'Asked for.' ) && false !== strpos( $ajax_body, 'You can cancel it here until then' ), '... and after the press it says in plain words when it happens and that it can be cancelled' );
+
+echo "\nWhat the settings cell says (Settings > Carriers > EasyPost)\n";
+
+if ( ! function_exists( 'esc_html_e' ) ) {
+    function esc_html_e( $text, $domain = 'default' ) {
+        echo $text;
+    }
+}
+require_once $fst_root . '/includes/class-fst-settings.php';
+fst_site( array( 'fst_db_version' => FST_DB_VERSION ) );
+$cell = html_entity_decode( strip_tags( FST_Settings::backfill_box_html() ), ENT_QUOTES );
+fst_assert( false === stripos( $cell, 'on their way are not registered' ) && false === stripos( $cell, 'on its way is not registered' ), 'the count never calls the rows "on their way" (old Unknown / Label Created records are counted too)' );
+fst_assert( false !== strpos( $cell, '2 USPS packages' ) && false !== stripos( $cell, 'old records' ), '... it says how many, and that old records are counted' );
+fst_assert( false !== strpos( $cell, '1 of them' ) && false !== strpos( $cell, 'Unknown' ), '... how many of them are still "Unknown" or "Label Created"' );
+fst_assert( false !== strpos( $cell, 'March 2, 2025' ), '... and when the oldest one was added' );
+fst_assert( 0 === strpos( trim( $cell ), 'While an EasyPost key is saved and USPS routing is not' ), 'the first line says when a new USPS package is registered by itself (a key saved, routing not "Never")' );
+fst_assert( false === strpos( $cell, 'never done by itself' ), '... and does not say "never done by itself" (an upgrade from before EasyPost support still asks once)' );
+$confirm = preg_match( '/data-confirm="([^"]*)"/', FST_Settings::backfill_box_html(), $m ) ? html_entity_decode( $m[1], ENT_QUOTES ) : '';
+fst_assert( false !== stripos( $confirm, 'charges' ) && false !== stripos( $confirm, 'old records' ), 'the confirm question names the cost and that old records are included' );
+
+echo "\nThe details window\n";
+
+fst_check( '1.10.1', '1.10.2' );
+$info = apply_filters( 'plugins_api', false, 'plugin_information', (object) array( 'slug' => 'fishotel-shiptracker' ) );
+fst_assert( is_object( $info ) && false !== strpos( $info->sections['changelog'], '/blob/main/CHANGELOG.md' ), 'its Changelog tab links to the CHANGELOG on the main branch (not to the commit list)' );
 
 // ---------------------------------------------------------------------------
 // 6. The zip WordPress downloads.

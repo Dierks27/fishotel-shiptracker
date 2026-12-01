@@ -652,7 +652,7 @@
 		/**
 		 * Settings > Carriers > EasyPost: ask for (after a confirm that
 		 * names the number of packages) or cancel the one-time
-		 * registration of the USPS packages already on their way. The
+		 * registration of the USPS packages not yet with EasyPost. The
 		 * server answers with the cell's new content.
 		 */
 		easyPostBackfill: function (e) {

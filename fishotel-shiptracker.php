@@ -97,6 +97,20 @@ final class FisHotel_ShipTracker {
         // hook may just have written it (see FST_Backfill_Request).
         FST_Backfill_Request::retire_old_flag();
 
+        // The updater, on every page load while the plugin is active, ALSO
+        // when WooCommerce is not: it gives GitHub's download the plugin's
+        // folder name and keeps the plugin's active state through an update
+        // (FST_Updater). Without it WordPress would install
+        // "fishotel-shiptracker-main" beside the plugin. It needs nothing
+        // from WooCommerce.
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-updater.php';
+        new FST_Updater( array(
+            'slug'        => FST_PLUGIN_BASENAME,
+            'repo'        => 'Dierks27/fishotel-shiptracker',
+            'version'     => FST_VERSION,
+            'plugin_file' => FST_PLUGIN_FILE,
+        ) );
+
         if ( ! class_exists( 'WooCommerce' ) ) {
             add_action( 'admin_notices', array( $this, 'wc_missing_notice' ) );
             return;
@@ -210,13 +224,7 @@ final class FisHotel_ShipTracker {
         // Settings > Carriers: ask for / cancel the one-time EasyPost registration.
         add_action( 'wp_ajax_fst_easypost_backfill', array( $this, 'ajax_easypost_backfill' ) );
 
-        // GitHub auto-updater.
-        new FST_Updater( array(
-            'slug'        => FST_PLUGIN_BASENAME,
-            'repo'        => 'Dierks27/fishotel-shiptracker',
-            'version'     => FST_VERSION,
-            'plugin_file' => FST_PLUGIN_FILE,
-        ) );
+        // The GitHub updater is created in init(), before the WooCommerce check.
 
         // Settings link on plugins page.
         add_filter( 'plugin_action_links_' . FST_PLUGIN_BASENAME, array( $this, 'plugin_action_links' ) );
@@ -685,7 +693,7 @@ final class FisHotel_ShipTracker {
 
         FST_Backfill_Request::make( 'settings' );
         wp_send_json_success( array(
-            'message' => __( 'Asked for. It happens at the next tracking check.', 'fishotel-shiptracker' ),
+            'message' => __( 'Done. ShipTracker registers them at its next tracking check, within about 30 minutes. You can cancel it here until then.', 'fishotel-shiptracker' ),
             'html'    => FST_Settings::backfill_box_html(),
         ) );
     }

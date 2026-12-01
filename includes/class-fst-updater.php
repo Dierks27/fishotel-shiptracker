@@ -27,8 +27,12 @@
  *     one the plugin is installed in BEFORE WordPress touches the installed
  *     plugin (fix_folder_name() on upgrader_source_selection). If that
  *     cannot be done, or the download is not this plugin, or it is older
- *     than what is installed, the update stops there and nothing has
- *     changed.
+ *     than what is installed, or the plugins folder cannot be written, the
+ *     update stops there and nothing has changed.
+ *   - Deactivate removes the update offer (withdraw_offer()): an inactive
+ *     plugin's code is not loaded, so nothing above would run for it.
+ *     The updater is created on every page load while the plugin is
+ *     active, also when WooCommerce is not.
  *
  * @package FisHotel_ShipTracker
  */
@@ -64,6 +68,9 @@ class FST_Updater {
     /** @var bool Was it active for the whole network (multisite)? */
     private $was_network_active = false;
 
+    /** @var bool Deactivated in this request: no update is offered for it. */
+    private $withdrawn = false;
+
     /**
      * Constructor.
      */
@@ -83,6 +90,10 @@ class FST_Updater {
         add_filter( 'upgrader_source_selection', array( $this, 'fix_folder_name' ), 10, 4 );
         add_filter( 'upgrader_post_install', array( $this, 'after_install' ), 10, 3 );
         add_filter( 'upgrader_install_package_result', array( $this, 'after_package_result' ), 10, 2 );
+
+        // Deactivate: take the update offer away. The code of an inactive
+        // plugin is not loaded, so none of the above would run for it.
+        add_action( 'deactivate_' . $this->slug, array( $this, 'withdraw_offer' ), 10, 0 );
 
         // "Check for Updates" link on the Plugins page.
         add_filter( 'plugin_row_meta', array( $this, 'plugin_row_meta' ), 10, 2 );
@@ -173,6 +184,11 @@ class FST_Updater {
      * Check GitHub for a newer version and inject it into the update transient.
      */
     public function check_for_update( $transient ) {
+        if ( $this->withdrawn && is_object( $transient ) ) {
+            unset( $transient->response[ $this->slug ] );
+            return $transient;
+        }
+
         if ( empty( $transient->checked ) ) {
             return $transient;
         }
@@ -211,6 +227,25 @@ class FST_Updater {
     }
 
     /**
+     * Deactivate (the owner pressing it, not WordPress's silent deactivation
+     * during an update): remove this plugin's offer from WordPress's update
+     * list. Once inactive, its code is not loaded, so the folder fix would
+     * not run and an update would install GitHub's folder
+     * ("fishotel-shiptracker-main") beside the plugin. WordPress's next full
+     * check builds the list without it; it comes back after Activate.
+     */
+    public function withdraw_offer() {
+        $this->withdrawn = true;
+
+        $transient = get_site_transient( 'update_plugins' );
+        if ( is_object( $transient ) && isset( $transient->response[ $this->slug ] ) ) {
+            unset( $transient->response[ $this->slug ] );
+            // check_for_update() runs again on this save and keeps it out.
+            set_site_transient( 'update_plugins', $transient );
+        }
+    }
+
+    /**
      * Provide plugin info for the "View Details" popup.
      */
     public function plugin_info( $result, $action, $args ) {
@@ -242,7 +277,7 @@ class FST_Updater {
             'download_link' => $remote['package'],
             'sections'      => array(
                 'description' => $plugin_data['Description'],
-                'changelog'   => '<p>See <a href="https://github.com/' . esc_attr( $this->repo ) . '/commits/' . esc_attr( $this->branch ) . '">GitHub commits</a> for details.</p>',
+                'changelog'   => '<p><a href="' . esc_url( 'https://github.com/' . $this->repo . '/blob/' . $this->branch . '/CHANGELOG.md' ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'What changed in each version (CHANGELOG)', 'fishotel-shiptracker' ) . '</a></p>',
             ),
         );
     }
@@ -310,6 +345,17 @@ class FST_Updater {
         if ( ! file_exists( WP_PLUGIN_DIR . '/' . $this->slug ) ) {
             return;
         }
+        // WordPress's activation looks the plugin up in its list of
+        // plugins, which it keeps for the whole request. That list may have
+        // been read while the folder was in WordPress's temporary backup (an
+        // update that failed after the backup was made), and then does not
+        // name the plugin: the activation would be refused and the plugin
+        // would stay switched off. Read the folder again first.
+        if ( function_exists( 'wp_clean_plugins_cache' ) ) {
+            wp_clean_plugins_cache( false );
+        } elseif ( function_exists( 'wp_cache_delete' ) ) {
+            wp_cache_delete( 'plugins', 'plugins' );
+        }
         activate_plugin( $this->slug, '', $this->was_network_active, true );
     }
 
@@ -344,6 +390,18 @@ class FST_Updater {
         // A single-file plugin has no folder to name.
         if ( '.' === $folder || '' === $folder ) {
             return $source;
+        }
+
+        // A plugins folder that cannot be written: WordPress would copy the
+        // installed plugin to its backup, empty the folder, fail to remove
+        // it, fail to put the backup back and then delete the backup. Stop
+        // here, while nothing has been touched.
+        $plugins_dir = untrailingslashit( method_exists( $wp_filesystem, 'wp_plugins_dir' ) ? $wp_filesystem->wp_plugins_dir() : WP_PLUGIN_DIR );
+        if ( method_exists( $wp_filesystem, 'is_writable' ) && ( ! $wp_filesystem->is_writable( $plugins_dir ) || ( $wp_filesystem->exists( $plugins_dir . '/' . $folder ) && ! $wp_filesystem->is_writable( $plugins_dir . '/' . $folder ) ) ) ) {
+            return new WP_Error(
+                'fst_update_unwritable',
+                __( 'WordPress cannot write to the plugins folder, so the update cannot be installed. Nothing was changed: the installed version is still in place.', 'fishotel-shiptracker' )
+            );
         }
 
         // Is it this plugin at all?

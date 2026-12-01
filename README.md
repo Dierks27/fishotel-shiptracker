@@ -15,15 +15,19 @@ Self-hosted shipment tracking for WooCommerce. Tracks UPS & USPS packages, sends
 3. Upload the ZIP file and click **Install Now**.
 4. Activate the plugin.
 
+GitHub's **Download ZIP** is for a FIRST install only: it unpacks to a folder called `fishotel-shiptracker-main`. Uploaded on a site that already has ShipTracker, WordPress installs it as a second copy instead of offering **Replace current with uploaded**. To replace an installed copy by upload, use a zip whose folder inside is `fishotel-shiptracker` (unzip GitHub's, rename the folder, zip it again), or simply update from the Plugins page.
+
 ### Updating
 
 Updates come from the WordPress **Plugins** page, like any other plugin's. Every six hours the plugin reads the version on the GitHub `main` branch; when it is higher than the installed one, the plugin's row shows "There is a new version … **update now**". **Check for Updates** in the row asks at once and says what it found.
 
-- An update only replaces the plugin's files, in the folder it is installed in, and leaves it active if it was active. It does not run the activation step, calls no carrier and no EasyPost, and changes no shipment (1.10.1 and later).
+- **Updating from 1.10.0 or earlier** (the live site runs 1.9.18): press **update now** in the plugin's row on the Plugins page, or use **Dashboard > Updates**. Do not open the link in a new tab and do not use the details window's button for this one update: on WordPress's other route (`update.php?action=upgrade-plugin`) the OLD version's code runs its old activation step once. 1.10.1 ignores and removes what it leaves behind, but an old-code request already running at that moment could still act on it.
+- From 1.10.1 on, an update only replaces the plugin's files, in the folder it is installed in, and leaves it active if it was active. It does not run the activation step, calls no carrier and no EasyPost, and changes no shipment, on every update route.
 - A version on `main` that is lower than the installed one is never offered or installed.
-- If an update cannot be completed (the download is damaged, a folder cannot be renamed), the installed version stays in place and stays active.
-- Uploading a zip with **Replace current with uploaded** works as before.
-- Pressing **Activate** (or Deactivate, then Activate) on a site that already has ShipTracker data does not register anything with EasyPost. The one-time registration of USPS packages that were added before EasyPost was set up is a button of its own: **ShipTracker > Settings > Carriers > EasyPost > USPS packages already on their way**. It says how many packages it would register (EasyPost charges for each) and asks first.
+- If WordPress reports that the update failed (a damaged download, a folder that cannot be renamed or written to), ShipTracker stays as it was, still active. If an update is cut off half way (the server stopped during it), upload the zip again and press Activate; that is safe.
+- Deactivate takes the update offer away; it comes back after Activate.
+- **Replace current with uploaded** needs a zip whose folder inside is `fishotel-shiptracker` (see Installation).
+- Pressing **Activate** (or Deactivate, then Activate) on a site that already has ShipTracker data does not register anything with EasyPost. The one-time registration of USPS packages that were added before EasyPost was set up is a button of its own: **ShipTracker > Settings > Carriers > EasyPost > USPS packages not yet with EasyPost**. It says how many USPS records it would send (old records included; EasyPost charges for each) and asks first.
 
 Alternatively, clone this repository into your `wp-content/plugins/` directory:
 

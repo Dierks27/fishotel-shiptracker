@@ -136,9 +136,35 @@ class FST_Backfill_Request {
      * @return int
      */
     public static function count_shipments() {
+        $summary = self::summary();
+        return $summary['count'];
+    }
+
+    /**
+     * What the run would register now, for the settings cell: every USPS
+     * shipment not marked delivered / failed / returned and without an
+     * EasyPost tracker. That includes old records (statuses Unknown and
+     * Label Created, from an import for example), which may not be on
+     * their way at all.
+     *
+     * @return array { count: int, old_status: int (Unknown or Label Created), oldest: string|null (created_at, 'Y-m-d H:i:s') }
+     */
+    public static function summary() {
+        $out = array( 'count' => 0, 'old_status' => 0, 'oldest' => null );
         if ( ! class_exists( 'FST_Shipment' ) ) {
-            return 0;
+            return $out;
         }
-        return count( (array) FST_Shipment::get_active_for_easypost_backfill() );
+        foreach ( (array) FST_Shipment::get_active_for_easypost_backfill() as $row ) {
+            $out['count']++;
+            $status = isset( $row->status ) ? (string) $row->status : '';
+            if ( in_array( $status, array( 'unknown', 'label_created', '' ), true ) ) {
+                $out['old_status']++;
+            }
+            $created = isset( $row->created_at ) ? (string) $row->created_at : '';
+            if ( '' !== $created && '0000-00-00 00:00:00' !== $created && ( null === $out['oldest'] || strcmp( $created, $out['oldest'] ) < 0 ) ) {
+                $out['oldest'] = $created;
+            }
+        }
+        return $out;
     }
 }
