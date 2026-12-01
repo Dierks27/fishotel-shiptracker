@@ -172,7 +172,7 @@ class FST_Letters_Admin {
 
             <?php if ( ! $has_active || ! FST_Letters::get_active_unmailed_letter( $order_id ) ) : ?>
                 <p style="margin:0 0 6px;">
-                    <label for="fst-letter-contents" style="font-size:12px;"><?php esc_html_e( 'Contents (used in emails):', 'fishotel-shiptracker' ); ?></label>
+                    <label for="fst-letter-contents" style="font-size:12px;"><?php esc_html_e( 'What is inside, in one word (for notes; the emails name the sticker lines themselves):', 'fishotel-shiptracker' ); ?></label>
                     <input type="text" id="fst-letter-contents" class="widefat" value="<?php echo esc_attr( FST_Letters::default_contents( $order ) ); ?>">
                 </p>
                 <button type="button" class="button <?php echo $is_sticker && ! $has_active ? 'button-primary' : ''; ?> widefat" id="fst-letter-create" <?php disabled( is_wp_error( $settings_ok ) ); ?><?php if ( $has_active ) : ?> data-confirm="<?php esc_attr_e( 'Make a SECOND letter with a new barcode for this order? Only for a second envelope. To replace a lost letter, use Resend.', 'fishotel-shiptracker' ); ?>"<?php endif; ?>>

@@ -1050,8 +1050,8 @@ class FST_Letters {
         $order->add_order_note( sprintf(
             'Letter %s status changed: %s → %s',
             $shipment->tracking_number,
-            FST_Carrier::get_status_label( $old_status ),
-            FST_Carrier::get_status_label( $new_status )
+            FST_Carrier::get_status_label( $old_status, self::CARRIER ),
+            FST_Carrier::get_status_label( $new_status, self::CARRIER )
         ), false );
 
         // The customer's two e-mails, each once per letter:
@@ -1601,6 +1601,11 @@ class FST_Letters {
      * off site-wide, and a status the owner changes by hand never comes
      * through here.
      *
+     * WooCommerce sends its status e-mails inside the status change (the
+     * default). A shop that queues them instead (filter
+     * `woocommerce_defer_transactional_emails`) sends them later, when
+     * this flag is down again: there the e-mail is not held back.
+     *
      * @param WC_Order $order
      * @param callable $change
      * @return mixed What $change returns.
@@ -1615,8 +1620,6 @@ class FST_Letters {
         foreach ( $extra as $id ) {
             add_filter( 'woocommerce_email_enabled_' . $id, array( __CLASS__, 'hold_back_email' ), PHP_INT_MAX, 2 );
         }
-        // Decide in this request, while the flag is up, also on a shop that queues its e-mails.
-        add_filter( 'woocommerce_defer_transactional_emails', '__return_false', PHP_INT_MAX );
 
         $before               = self::$quiet_order_id;
         self::$quiet_order_id = (int) $order->get_id();
@@ -1625,7 +1628,6 @@ class FST_Letters {
         } finally {
             self::$quiet_order_id = $before;
             if ( function_exists( 'remove_filter' ) ) {
-                remove_filter( 'woocommerce_defer_transactional_emails', '__return_false', PHP_INT_MAX );
                 foreach ( $extra as $id ) {
                     remove_filter( 'woocommerce_email_enabled_' . $id, array( __CLASS__, 'hold_back_email' ), PHP_INT_MAX );
                 }

@@ -416,4 +416,12 @@ fst_assert_same( 'package', fst_mx_call( 'FST_Letters', 'rest_of_order', array( 
 fst_mx_package_delivered( $o );
 fst_assert_same( true, fst_mx_call( 'FST_Letters', 'rest_of_order', array( $o ) ), 'rest of the order: delivered' );
 
+// A letter's status in the order notes reads as it does everywhere else.
+$o = fst_mx_order( 210, 'shipped' );
+$l = fst_mx_print( $o );
+fst_mx_mailed( $l, '2026-12-19 10:00:00' );
+fst_mx_final_scan( $l, '2026-12-20 08:00:00' );
+FST_Letters::handle_status_change( FST_Shipment::get( $l->shipment_id ), 'in_transit', 'out_for_delivery' );
+fst_assert_same( 1, preg_match( '/status changed: In Transit → At Local Post Office/', fst_mx_notes( $o ) ), 'the order note says "At Local Post Office", not "Out for Delivery"' );
+
 fst_test_finish();
