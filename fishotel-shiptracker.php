@@ -3,7 +3,7 @@
  * Plugin Name: FisHotel ShipTracker
  * Plugin URI: https://fishotel.com
  * Description: Self-hosted shipment tracking for WooCommerce. Tracks UPS & USPS packages, sends automated email notifications, and provides a branded tracking page for customers.
- * Version: 1.9.14
+ * Version: 1.10.1
  * Author: FisHotel
  * Author URI: https://fishotel.com
  * Text Domain: fishotel-shiptracker
@@ -19,8 +19,8 @@
 defined( 'ABSPATH' ) || exit;
 
 // Plugin constants
-define( 'FST_VERSION', '1.9.14' );
-define( 'FST_DB_VERSION', '1.2.0' );
+define( 'FST_VERSION', '1.10.1' );
+define( 'FST_DB_VERSION', '1.5.0' );
 define( 'FST_PLUGIN_FILE', __FILE__ );
 define( 'FST_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'FST_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -52,6 +52,12 @@ final class FisHotel_ShipTracker {
     /** @var FST_Pickup|null */
     public $pickup = null;
 
+    /** @var FST_Letters|null */
+    public $letters = null;
+
+    /** @var FST_Letters_Admin|null */
+    public $letters_admin = null;
+
     /**
      * Get the single instance.
      */
@@ -71,6 +77,7 @@ final class FisHotel_ShipTracker {
 
         // Load activator/deactivator EARLY — they must be available before
         // plugins_loaded fires (which has already happened during activation).
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-backfill-request.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-activator.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-deactivator.php';
 
@@ -83,6 +90,27 @@ final class FisHotel_ShipTracker {
      * Initialize the plugin — only if WooCommerce is active.
      */
     public function init() {
+        // First thing on every page load, before the tracker and its cron
+        // callbacks exist (init_hooks() below): the option with which
+        // 1.10.0 and earlier started the paid EasyPost run is removed. The
+        // update to this version is run by the old code, whose activation
+        // hook may just have written it (see FST_Backfill_Request).
+        FST_Backfill_Request::retire_old_flag();
+
+        // The updater, on every page load while the plugin is active, ALSO
+        // when WooCommerce is not: it gives GitHub's download the plugin's
+        // folder name and keeps the plugin's active state through an update
+        // (FST_Updater). Without it WordPress would install
+        // "fishotel-shiptracker-main" beside the plugin. It needs nothing
+        // from WooCommerce.
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-updater.php';
+        new FST_Updater( array(
+            'slug'        => FST_PLUGIN_BASENAME,
+            'repo'        => 'Dierks27/fishotel-shiptracker',
+            'version'     => FST_VERSION,
+            'plugin_file' => FST_PLUGIN_FILE,
+        ) );
+
         if ( ! class_exists( 'WooCommerce' ) ) {
             add_action( 'admin_notices', array( $this, 'wc_missing_notice' ) );
             return;
@@ -100,9 +128,13 @@ final class FisHotel_ShipTracker {
      */
     private function includes() {
         // Core.
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-backfill-request.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-activator.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-deactivator.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-shipment.php';
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-label-cost.php';
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-supplies.php';
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-ship-mode.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-tracker.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-order.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-settings.php';
@@ -118,6 +150,14 @@ final class FisHotel_ShipTracker {
         require_once FST_PLUGIN_DIR . 'includes/carriers/class-fst-carrier.php';
         require_once FST_PLUGIN_DIR . 'includes/carriers/class-fst-carrier-ups.php';
         require_once FST_PLUGIN_DIR . 'includes/carriers/class-fst-carrier-usps.php';
+        require_once FST_PLUGIN_DIR . 'includes/carriers/class-fst-carrier-usps-letter.php';
+
+        // USPS letters (Intelligent Mail barcode + IV-MTR).
+        require_once FST_PLUGIN_DIR . 'includes/letters/class-fst-imb.php';
+        require_once FST_PLUGIN_DIR . 'includes/letters/class-fst-letters.php';
+        require_once FST_PLUGIN_DIR . 'includes/letters/class-fst-letter-address.php';
+        require_once FST_PLUGIN_DIR . 'includes/letters/class-fst-ivmtr.php';
+        require_once FST_PLUGIN_DIR . 'includes/letters/class-fst-letters-admin.php';
 
         // Aggregators.
         require_once FST_PLUGIN_DIR . 'includes/class-fst-easypost.php';
@@ -134,6 +174,8 @@ final class FisHotel_ShipTracker {
         $this->myaccount = new FST_MyAccount();
         $this->checkout  = new FST_Checkout();
         $this->pickup    = new FST_Pickup();
+        $this->letters   = new FST_Letters();
+        $this->letters_admin = new FST_Letters_Admin();
 
         // REST API — FST_REST_API::register_routes() is called directly, no constructor hook.
         $rest_api = new FST_REST_API();
@@ -147,6 +189,10 @@ final class FisHotel_ShipTracker {
 
         // Admin dashboard widget.
         add_action( 'wp_dashboard_setup', array( $this, 'add_dashboard_widget' ) );
+
+        // Supplies at or under their reorder level, for other plugins:
+        // apply_filters( 'fst_low_supplies', array() ).
+        add_filter( 'fst_low_supplies', array( 'FST_Supplies', 'filter_low_supplies' ) );
 
         // Register custom "Shipped" order status.
         add_action( 'init', array( $this, 'register_shipped_order_status' ) );
@@ -175,13 +221,10 @@ final class FisHotel_ShipTracker {
         // Test EasyPost connection AJAX handler.
         add_action( 'wp_ajax_fst_test_easypost', array( $this, 'ajax_test_easypost' ) );
 
-        // GitHub auto-updater.
-        new FST_Updater( array(
-            'slug'        => FST_PLUGIN_BASENAME,
-            'repo'        => 'Dierks27/fishotel-shiptracker',
-            'version'     => FST_VERSION,
-            'plugin_file' => FST_PLUGIN_FILE,
-        ) );
+        // Settings > Carriers: ask for / cancel the one-time EasyPost registration.
+        add_action( 'wp_ajax_fst_easypost_backfill', array( $this, 'ajax_easypost_backfill' ) );
+
+        // The GitHub updater is created in init(), before the WooCommerce check.
 
         // Settings link on plugins page.
         add_filter( 'plugin_action_links_' . FST_PLUGIN_BASENAME, array( $this, 'plugin_action_links' ) );
@@ -375,6 +418,17 @@ final class FisHotel_ShipTracker {
         $late_count      = count( $late );
         $base_url        = admin_url( 'admin.php?page=fst-dashboard' );
 
+        // Supplies to reorder (counted supplies at or under their level).
+        $low_supplies = FST_Supplies::get_low_supplies();
+        if ( ! empty( $low_supplies ) ) {
+            FST_Settings::render_reorder_notice( $low_supplies );
+            ?>
+            <p style="margin: -6px 0 14px; font-size: 12px;">
+                <a href="<?php echo esc_url( admin_url( 'admin.php?page=fst-settings&tab=boxes#fst-supplies-log' ) ); ?>"><?php esc_html_e( 'Log a purchase or recount', 'fishotel-shiptracker' ); ?></a>
+            </p>
+            <?php
+        }
+
         // Needs attention section.
         if ( $exception_count > 0 || $late_count > 0 ) : ?>
             <div style="background: #fff8f8; border: 1px solid #f5c6cb; border-left: 4px solid #dc3545; padding: 10px 14px; margin-bottom: 14px; border-radius: 3px;">
@@ -439,7 +493,7 @@ final class FisHotel_ShipTracker {
                         <?php endif; ?>
                     </td>
                     <td style="padding: 6px 4px; color: #666;">
-                        <?php echo esc_html( strtoupper( $ship->carrier ) ); ?>
+                        <?php echo esc_html( FST_Carrier::get_carrier_label( $ship->carrier ) ); ?>
                     </td>
                     <td style="padding: 6px 4px; color: #999; text-align: right;">
                         <?php echo $ship->delivered_date ? esc_html( date_i18n( 'M j', strtotime( $ship->delivered_date ) ) ) : '&mdash;'; ?>
@@ -597,6 +651,51 @@ final class FisHotel_ShipTracker {
 
         $mode = FST_EasyPost::is_test_mode() ? 'test' : 'production';
         wp_send_json_success( array( 'message' => 'EasyPost connection successful! (' . $mode . ' mode)' ) );
+    }
+
+    /**
+     * AJAX: the button under Settings > Carriers > EasyPost that asks for
+     * (or cancels) the one-time registration of the USPS packages on their
+     * way. It only stores or removes the request; the next tracking run
+     * does the registering (FST_Tracker::maybe_run_easypost_backfill()).
+     */
+    public function ajax_easypost_backfill() {
+        check_ajax_referer( 'fst_nonce', 'nonce' );
+
+        if ( ! current_user_can( 'manage_woocommerce' ) ) {
+            wp_send_json_error( array( 'message' => 'Unauthorized' ), 403 );
+        }
+
+        $do = isset( $_POST['do'] ) ? sanitize_key( wp_unslash( $_POST['do'] ) ) : '';
+
+        if ( 'cancel' === $do ) {
+            FST_Backfill_Request::cancel();
+            wp_send_json_success( array(
+                'message' => __( 'Cancelled. Nothing will be registered.', 'fishotel-shiptracker' ),
+                'html'    => FST_Settings::backfill_box_html(),
+            ) );
+        }
+
+        if ( 'request' !== $do ) {
+            wp_send_json_error( array( 'message' => __( 'Nothing was changed.', 'fishotel-shiptracker' ) ) );
+        }
+
+        if ( ! FST_EasyPost::has_credentials() ) {
+            wp_send_json_error( array( 'message' => __( 'Save an EasyPost API key first.', 'fishotel-shiptracker' ) ) );
+        }
+
+        if ( 0 === FST_Backfill_Request::count_shipments() ) {
+            wp_send_json_error( array(
+                'message' => __( 'There is no USPS package to register.', 'fishotel-shiptracker' ),
+                'html'    => FST_Settings::backfill_box_html(),
+            ) );
+        }
+
+        FST_Backfill_Request::make( 'settings' );
+        wp_send_json_success( array(
+            'message' => __( 'Done. ShipTracker registers them at its next tracking check, within about 30 minutes. You can cancel it here until then.', 'fishotel-shiptracker' ),
+            'html'    => FST_Settings::backfill_box_html(),
+        ) );
     }
 
     /**

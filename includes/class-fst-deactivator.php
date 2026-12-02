@@ -24,6 +24,12 @@ class FST_Deactivator {
         delete_transient( 'fst_ups_access_token' );
         delete_transient( 'fst_usps_access_token' );
 
+        // USPS letters: the IV-MTR and address-check logins (USPS gives new
+        // ones on the next use) and the stored IV-MTR refresh token.
+        delete_transient( 'fst_ivmtr_token' );
+        delete_transient( 'fst_usps_addresses_token' );
+        delete_option( 'fst_ivmtr_refresh' );
+
         flush_rewrite_rules();
     }
 }

@@ -17,9 +17,12 @@ class FST_Email {
      *
      * @param string   $body_content  The user-defined template body (with shortcodes already replaced).
      * @param string   $status        The shipment status slug (for accent color).
+     * @param bool     $fluid         True: the 600-pixel container narrows to the
+     *                                screen on a phone (the letter e-mails). False
+     *                                (every package e-mail): fixed width, as before.
      * @return string  Complete HTML email.
      */
-    public static function wrap( $body_content, $status = '' ) {
+    public static function wrap( $body_content, $status = '', $fluid = false ) {
         $site_name    = get_bloginfo( 'name' );
         $site_url     = home_url();
         $accent_color = FST_Carrier::get_status_color( $status );
@@ -45,7 +48,7 @@ class FST_Email {
 <td align="center" style="padding: 30px 15px;">
 
 <!-- Main Container -->
-<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="<?php echo $fluid ? 'width:100%; max-width: 600px; ' : ''; ?>background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
 
 <!-- Header -->
 <tr>
@@ -58,7 +61,7 @@ class FST_Email {
 
 <!-- Body -->
 <tr>
-<td style="padding: 32px 40px; color: #333333; font-size: 15px; line-height: 1.7;">
+<td style="padding: <?php echo $fluid ? '28px 24px' : '32px 40px'; ?>; color: #333333; font-size: <?php echo $fluid ? '16px' : '15px'; ?>; line-height: 1.7;">
 <?php echo $body_content; ?>
 </td>
 </tr>

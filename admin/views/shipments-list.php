@@ -88,8 +88,8 @@ $status_counts = FST_Shipment::count_by_status();
  * @param string $status The status code.
  * @return string
  */
-function fst_format_status_label( $status ) {
-    return FST_Carrier::get_status_label( $status );
+function fst_format_status_label( $status, $carrier = '' ) {
+    return FST_Carrier::get_status_label( $status, $carrier );
 }
 
 /**
@@ -159,6 +159,7 @@ function fst_is_shipment_late( $shipment ) {
             </div>
         </a>
     </div>
+    <p class="description" style="margin:-12px 0 16px;"><?php esc_html_e( 'The cards count boxes only. USPS sticker letters are in the list below, with the carrier "USPS letter".', 'fishotel-shiptracker' ); ?></p>
 
     <!-- Filter Bar -->
     <div class="fst-filter-bar" style="background: #fff; padding: 15px; border: 1px solid #ccd0d4; border-radius: 4px; margin-bottom: 20px;">
@@ -187,6 +188,7 @@ function fst_is_shipment_late( $shipment ) {
                     <option value=""><?php esc_html_e( 'All Carriers', 'fishotel-shiptracker' ); ?></option>
                     <option value="ups" <?php selected( $carrier_filter, 'ups' ); ?>>UPS</option>
                     <option value="usps" <?php selected( $carrier_filter, 'usps' ); ?>>USPS</option>
+                    <option value="usps_letter" <?php selected( $carrier_filter, 'usps_letter' ); ?>>USPS Letter</option>
                 </select>
             </div>
 
@@ -234,11 +236,11 @@ function fst_is_shipment_late( $shipment ) {
                             <code><?php echo esc_html( $shipment->tracking_number ); ?></code>
                         </td>
                         <td>
-                            <?php echo esc_html( strtoupper( $shipment->carrier ) ); ?>
+                            <?php echo esc_html( FST_Carrier::get_carrier_label( $shipment->carrier ) ); ?>
                         </td>
                         <td>
                             <span class="fst-status-badge" data-id="<?php echo esc_attr( $shipment->id ); ?>" style="background-color: <?php echo esc_attr( FST_Carrier::get_status_color( $shipment->status ) ); ?>; color: #fff; padding: 2px 8px; border-radius: 3px; font-size: 11px; display: inline-block;">
-                                <?php echo esc_html( fst_format_status_label( $shipment->status ) ); ?>
+                                <?php echo esc_html( fst_format_status_label( $shipment->status, $shipment->carrier ) ); ?>
                             </span>
                             <?php if ( $is_late ) : ?>
                                 <span style="background-color: #dc3545; color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 10px; display: inline-block; margin-left: 4px;"><?php esc_html_e( 'LATE', 'fishotel-shiptracker' ); ?></span>

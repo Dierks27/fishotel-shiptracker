@@ -12,7 +12,8 @@ class FST_Tracker {
     public function __construct() {
         add_action( 'fst_poll_shipments', array( $this, 'poll_all_shipments' ) );
 
-        // One-shot EasyPost backfill — runs after the main poll on the same hook.
+        // The one-time EasyPost run, only when asked for (FST_Backfill_Request)
+        // — after the main poll on the same hook.
         add_action( 'fst_poll_shipments', array( $this, 'maybe_run_easypost_backfill' ), 20 );
 
         // Ensure the polling cron is scheduled — recovers if the activation
@@ -132,6 +133,19 @@ class FST_Tracker {
             $old_status = $shipment->status;
             $new_status = ! empty( $result['status'] ) ? $result['status'] : $old_status;
 
+            // WHY (shiptracker-9): carriers answer 'unknown' for unmapped or
+            // transient responses. Once a real status is on the row, treat
+            // 'unknown' as "no change" so the row never regresses and the next
+            // real update does not re-fire the status-change emails.
+            if ( 'unknown' === $new_status && 'unknown' !== $old_status ) {
+                $new_status = $old_status;
+                // Keep the stored detail too: an 'unknown' reply carries an
+                // empty/unmapped summary, and "In Transit" with a blank detail
+                // line is what the customer would otherwise see until the next
+                // good poll (mirrors the EasyPost skip path).
+                $result['status_detail'] = $shipment->status_detail;
+            }
+
             // Build update data.
             $update = array(
                 'status'        => $new_status,
@@ -214,6 +228,12 @@ class FST_Tracker {
      * @param string $new_status
      */
     private function process_status_change( $shipment, $old_status, $new_status ) {
+        // USPS letters have their own emails and never move the order status.
+        if ( class_exists( 'FST_Letters' ) && FST_Letters::is_letter_shipment( $shipment ) ) {
+            FST_Letters::handle_status_change( $shipment, $old_status, $new_status );
+            return;
+        }
+
         $order = wc_get_order( $shipment->order_id );
         if ( ! $order ) {
             $this->log( sprintf( 'Order not found: %d', $shipment->order_id ) );
@@ -231,6 +251,31 @@ class FST_Tracker {
         // Get status action config.
         $status_actions = get_option( 'fst_status_actions', array() );
         $actions        = isset( $status_actions[ $new_status ] ) ? $status_actions[ $new_status ] : array();
+
+        // WHY (shiptracker-5): a refunded / cancelled / failed order must never
+        // be flipped to Shipped or Completed by a carrier event — that fires
+        // WooCommerce's "Completed order" email and hides the refund behind a
+        // Completed status. The shipment row update and customer tracking
+        // (emails, My Account) are kept; only the WC order status transitions
+        // below are skipped, with a note (when one would have run) so the
+        // admin can see why.
+        $order_closed = $order->has_status( array( 'refunded', 'cancelled', 'failed' ) );
+        if ( $order_closed ) {
+            $would_transition = ( ! empty( $actions['order_status'] ) && 'none' !== $actions['order_status'] )
+                || 'delivered' === $new_status;
+            if ( $would_transition ) {
+                $order->add_order_note(
+                    sprintf(
+                        'ShipTracker: shipment %s reached %s, but order is %s — order status left unchanged.',
+                        $shipment->tracking_number,
+                        FST_Carrier::get_status_label( $new_status ),
+                        $order->get_status()
+                    ),
+                    false
+                );
+                $this->log( sprintf( 'Order %d is %s: skipped status actions / auto-complete', $shipment->order_id, $order->get_status() ) );
+            }
+        }
 
         // Send customer email.
         if ( ! empty( $actions['email_customer'] ) ) {
@@ -252,7 +297,7 @@ class FST_Tracker {
         }
 
         // Change WooCommerce order status.
-        if ( ! empty( $actions['order_status'] ) && 'none' !== $actions['order_status'] ) {
+        if ( ! $order_closed && ! empty( $actions['order_status'] ) && 'none' !== $actions['order_status'] ) {
             $target_status = $actions['order_status'];
             $current       = $order->get_status();
 
@@ -291,8 +336,10 @@ class FST_Tracker {
                 );
                 $this->log( sprintf( 'Order %d: skipped auto-shipped (partial shipment)', $shipment->order_id ) );
             } elseif ( $target_status !== $current ) {
-                $order->set_status( $target_status, sprintf( 'ShipTracker: shipment %s', FST_Carrier::get_status_label( $new_status ) ) );
-                $order->save();
+                $this->change_order_status( $order, $target_status, static function () use ( $order, $target_status, $new_status ) {
+                    $order->set_status( $target_status, sprintf( 'ShipTracker: shipment %s', FST_Carrier::get_status_label( $new_status ) ) );
+                    $order->save();
+                } );
                 $this->log( sprintf( 'Order %d status changed to %s', $shipment->order_id, $target_status ) );
             }
         }
@@ -304,14 +351,17 @@ class FST_Tracker {
         // and orders stayed at Shipped after every shipment delivered.
         // Coverage-guarded: multi-shipment orders only complete when every
         // line item is in a delivered shipment.
-        if ( 'delivered' === $new_status
+        if ( ! $order_closed
+             && 'delivered' === $new_status
              && '1' === (string) get_option( 'fst_auto_complete_orders', '1' )
              && $this->is_order_fully_delivered( $order )
              && 'completed' !== $order->get_status() ) {
-            $order->update_status(
-                'completed',
-                'ShipTracker: all shipments delivered — order auto-completed.'
-            );
+            $this->change_order_status( $order, 'completed', static function () use ( $order ) {
+                $order->update_status(
+                    'completed',
+                    'ShipTracker: all shipments delivered — order auto-completed.'
+                );
+            } );
         }
 
         // Send SMS notification via email-to-SMS gateway.
@@ -319,6 +369,102 @@ class FST_Tracker {
 
         // Fire action hook for extensibility.
         do_action( 'fst_status_changed', $shipment, $old_status, $new_status, $order );
+    }
+
+    /**
+     * Run a status change a PACKAGE's tracking makes. Exactly the change
+     * itself, with one exception: an order that also has a sticker letter,
+     * being completed, while the owner ticked the Letters setting "do not
+     * send WooCommerce's Completed order e-mail on such orders" — then
+     * that e-mail is held back for this change (FST_Letters::quietly()).
+     * With the setting off (the default), or no letter on the order,
+     * nothing differs from 1.9.18.
+     *
+     * @param WC_Order $order
+     * @param string   $target The status being set.
+     * @param callable $change
+     */
+    private function change_order_status( $order, $target, $change ) {
+        if ( 'completed' === $target && class_exists( 'FST_Letters' ) && FST_Letters::holds_back_for( $order ) ) {
+            FST_Letters::quietly( $order, $change );
+            return;
+        }
+        call_user_func( $change );
+    }
+
+    /**
+     * Auto-Complete for an order whose USPS letter now counts as delivered
+     * (24 hours after its final local scan, or 10 days after mailing with
+     * no scan there; FST_Letters::count_delivered(), from cron). The
+     * package rule, unchanged: "Auto-Complete Orders" on, the order not
+     * refunded / cancelled / failed, and EVERY line in a delivered
+     * shipment (boxes delivered, letters past their 24 hours). For a
+     * letter only a Processing or Shipped order is completed.
+     *
+     * The change goes through FST_Letters::quietly(): on an order whose
+     * every shipment is a letter, WooCommerce's "Completed order" e-mail
+     * is held back for this change (the customer already has the letter's
+     * own two e-mails); an order that also has a package gets it as any
+     * package order does.
+     *
+     * @param object $shipment The letter's shipment row.
+     * @return string completed | partial | off | status | closed | no_order
+     */
+    public function maybe_complete_for_letter( $shipment, $why = '' ) {
+        $why = '' !== $why ? $why : '24 hours after its final local scan';
+        $order = wc_get_order( $shipment->order_id );
+        if ( ! $order ) {
+            return 'no_order';
+        }
+        if ( $order->has_status( array( 'refunded', 'cancelled', 'failed' ) ) ) {
+            return 'closed';
+        }
+        if ( '1' !== (string) get_option( 'fst_auto_complete_orders', '1' ) ) {
+            return 'off';
+        }
+        if ( ! in_array( $order->get_status(), array( 'processing', 'shipped' ), true ) ) {
+            return 'status';
+        }
+
+        if ( $this->is_order_fully_delivered( $order ) ) {
+            FST_Letters::quietly( $order, static function () use ( $order, $why ) {
+                $order->update_status(
+                    'completed',
+                    sprintf( 'ShipTracker: every item delivered (the letter counts as delivered %s) — order auto-completed.', $why )
+                );
+            } );
+            $this->log( sprintf( 'Order %d auto-completed: letter %s counts as delivered', $shipment->order_id, $shipment->tracking_number ) );
+            return 'completed';
+        }
+
+        $order->add_order_note(
+            sprintf( 'ShipTracker: the letter counts as delivered now (%s). The order will be completed when the rest of the order is delivered too.', $why ),
+            false
+        );
+        return 'partial';
+    }
+
+    /**
+     * After an unmailed letter was removed from an order (a label made by
+     * mistake): if everything else was delivered meanwhile, the order
+     * completes now — nothing else would look at it again. The package
+     * rule, unchanged: Auto-Complete Orders on, Processing or Shipped,
+     * every line in a delivered shipment.
+     *
+     * @param WC_Order $order
+     * @return bool Completed now.
+     */
+    public function maybe_complete_after_letter_removed( $order ) {
+        if ( ! $order || '1' !== (string) get_option( 'fst_auto_complete_orders', '1' )
+            || ! in_array( $order->get_status(), array( 'processing', 'shipped' ), true )
+            || ! FST_Shipment::get_by_order( $order->get_id() )
+            || ! $this->is_order_fully_delivered( $order ) ) {
+            return false;
+        }
+        $this->change_order_status( $order, 'completed', static function () use ( $order ) {
+            $order->update_status( 'completed', 'ShipTracker: all shipments delivered — order auto-completed.' );
+        } );
+        return true;
     }
 
     /**
@@ -361,6 +507,12 @@ class FST_Tracker {
      * @return true|WP_Error
      */
     private function maybe_promote_to_easypost( $shipment ) {
+        // Only USPS packages go to EasyPost. A USPS letter (usps_letter) is
+        // tracked through IV-MTR and must never become a paid EasyPost tracker.
+        if ( ! isset( $shipment->carrier ) || 'usps' !== $shipment->carrier ) {
+            return new WP_Error( 'fst_easypost_not_usps', 'Only USPS packages are tracked through EasyPost.' );
+        }
+
         if ( ! FST_EasyPost::has_credentials() ) {
             return new WP_Error( 'fst_easypost_not_configured', 'EasyPost is not configured.' );
         }
@@ -391,23 +543,34 @@ class FST_Tracker {
     }
 
     /**
-     * Run the one-shot EasyPost backfill if it's pending and EasyPost is configured.
+     * Register the USPS packages on their way with EasyPost, once, when
+     * that was asked for and an EasyPost key is saved.
+     *
+     * EasyPost charges for each package, so this runs only on a request
+     * that this code wrote itself (FST_Backfill_Request::make(): the
+     * settings button, or the upgrade of a site from before EasyPost
+     * support). The option that 1.10.0 and earlier set on every
+     * activation is never looked at to decide anything; it is removed
+     * here, at the start of every tracking run, as it is on every page
+     * load (FisHotel_ShipTracker::init()).
      *
      * Hooked to fst_poll_shipments at priority 20 so it runs after the main poll.
      */
     public function maybe_run_easypost_backfill() {
-        if ( 'yes' !== get_option( 'fst_easypost_backfill_pending', 'no' ) ) {
+        FST_Backfill_Request::retire_old_flag( true );
+
+        if ( ! FST_Backfill_Request::is_waiting() ) {
             return;
         }
 
-        // Leave the flag set until EasyPost is configured, so configuring it
-        // later still triggers the backfill on a subsequent cron run.
+        // The request waits until EasyPost is configured; Settings >
+        // Carriers shows it, with a button to cancel it.
         if ( ! FST_EasyPost::has_credentials() ) {
-            $this->log( 'EasyPost backfill pending, but no credentials configured yet.' );
+            $this->log( 'EasyPost backfill requested, but no credentials configured yet.' );
             return;
         }
 
-        $this->log( 'Running one-shot EasyPost backfill' );
+        $this->log( 'Running the requested one-time EasyPost backfill' );
         $result = FST_EasyPost::backfill_active_shipments();
         $this->log( sprintf(
             'EasyPost backfill: %d registered, %d skipped, %d errors',
@@ -416,7 +579,7 @@ class FST_Tracker {
             $result['errors']
         ) );
 
-        delete_option( 'fst_easypost_backfill_pending' );
+        FST_Backfill_Request::cancel();
     }
 
     /**
@@ -484,8 +647,18 @@ class FST_Tracker {
     /**
      * Whether every line item on $order is in a shipment with status 'delivered'.
      *
-     * Mirrors FST_Order::is_order_fully_shipped(). A shipment with NULL/empty
+     * Mirrors FST_Order::is_order_fully_shipped(). A box with NULL/empty
      * line_item_ids is treated as covering ALL items on its order.
+     *
+     * A USPS letter (usps_letter) has no "delivered" scan: it counts as
+     * delivered 24 hours after its final local scan, or 10 days after it
+     * was mailed with no such scan (FST_Letters::shipment_delivery_state()),
+     * and then covers only the lines it lists (its order's sticker lines)
+     * — a letter never stands for the whole order. While the letter in
+     * use does not count yet, its lines are not delivered, even when a
+     * delivered box lists them too. The same holds while a flagged order
+     * ("sticker goes by letter") has no letter yet
+     * (FST_Letters::lines_waiting_for_a_letter()).
      *
      * @param WC_Order $order
      * @return bool
@@ -496,16 +669,34 @@ class FST_Tracker {
             return true;
         }
 
-        $shipments     = FST_Shipment::get_by_order( $order->get_id() );
-        $delivered_ids = array();
+        $shipments      = FST_Shipment::get_by_order( $order->get_id() );
+        $delivered_ids  = array(); // Lines in a delivered box.
+        $letter_ids     = array(); // Lines in a letter that counts as delivered.
+        $letter_pending = array(); // Lines in the letter in use that does not count yet.
 
         foreach ( $shipments as $s ) {
+            if ( FST_Shipment::is_letter( $s ) ) {
+                $state = class_exists( 'FST_Letters' ) ? FST_Letters::shipment_delivery_state( $s ) : 'none';
+                if ( 'none' === $state || empty( $s->line_item_ids ) ) {
+                    continue;
+                }
+                $ids = json_decode( $s->line_item_ids, true );
+                if ( is_array( $ids ) ) {
+                    if ( 'delivered' === $state ) {
+                        $letter_ids = array_merge( $letter_ids, array_map( 'absint', $ids ) );
+                    } else {
+                        $letter_pending = array_merge( $letter_pending, array_map( 'absint', $ids ) );
+                    }
+                }
+                continue;
+            }
             if ( 'delivered' !== $s->status ) {
                 continue;
             }
             if ( empty( $s->line_item_ids ) ) {
                 // Delivered shipment with no item scope = covers everything.
-                return true;
+                $delivered_ids = array_merge( $delivered_ids, $order_item_ids );
+                continue;
             }
             $ids = json_decode( $s->line_item_ids, true );
             if ( is_array( $ids ) ) {
@@ -513,8 +704,22 @@ class FST_Tracker {
             }
         }
 
-        $delivered_ids = array_unique( $delivered_ids );
-        $undelivered   = array_diff( $order_item_ids, $delivered_ids );
+        // A line that travels in a letter is delivered when the letter is,
+        // whatever a box says about it: a supplier's package added with
+        // every line ticked (or with no item list) lists the sticker line
+        // too, but the sticker is in the envelope. Without a letter in
+        // use on the order nothing changes for boxes.
+        //
+        // An order whose sticker goes by letter (FisHotel Misc's flag) and
+        // has no letter yet: its sticker lines wait for the letter to be
+        // made and mailed, so the order does not complete (and drop off
+        // the "Stickers to mail by letter" line) with the sticker unsent.
+        if ( ! $letter_ids && ! $letter_pending && class_exists( 'FST_Letters' ) ) {
+            $letter_pending = FST_Letters::lines_waiting_for_a_letter( $order );
+        }
+        $letter_pending = array_diff( array_unique( $letter_pending ), $letter_ids );
+        $delivered_ids  = array_unique( array_merge( array_diff( $delivered_ids, $letter_pending ), $letter_ids ) );
+        $undelivered    = array_diff( $order_item_ids, $delivered_ids );
 
         return empty( $undelivered );
     }
@@ -741,6 +946,7 @@ class FST_Tracker {
         switch ( $slug ) {
             case 'ups':  return new FST_Carrier_UPS();
             case 'usps': return new FST_Carrier_USPS();
+            case 'usps_letter': return new FST_Carrier_USPS_Letter();
             default:     return null;
         }
     }
