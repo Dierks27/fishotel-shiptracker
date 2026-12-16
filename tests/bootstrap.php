@@ -282,14 +282,60 @@ class WC_Order {
         $this->item_ids = $item_ids;
         $this->meta     = $meta;
         $this->status   = $status;
+        foreach ( array_keys( $meta ) as $key ) {
+            $this->meta_ids[ $key ] = self::$next_meta_id++;
+        }
     }
+
+    /** @var array meta key => the id of its stored row (as WC_Meta_Data carries it). */
+    private $meta_ids = array();
+
+    /** @var int The next meta row id, shared by every order (like an auto-increment column). */
+    public static $next_meta_id = 1;
 
     public function update_meta_data( $key, $value ) {
         $this->meta[ $key ] = $value;
+        if ( ! isset( $this->meta_ids[ $key ] ) ) {
+            $this->meta_ids[ $key ] = self::$next_meta_id++;
+        }
     }
 
     public function delete_meta_data( $key ) {
-        unset( $this->meta[ $key ] );
+        unset( $this->meta[ $key ], $this->meta_ids[ $key ] );
+    }
+
+    /**
+     * The meta as WooCommerce hands it out: objects with id, key, value.
+     *
+     * @return object[]
+     */
+    public function get_meta_data() {
+        $list = array();
+        foreach ( $this->meta as $key => $value ) {
+            $list[] = (object) array( 'id' => isset( $this->meta_ids[ $key ] ) ? $this->meta_ids[ $key ] : 0, 'key' => $key, 'value' => $value );
+        }
+        return $list;
+    }
+
+    /** The order store double (used with HPOS on). */
+    public function get_data_store() {
+        return new FST_Test_Order_Store();
+    }
+
+    /**
+     * Delete the stored meta row with this id, as one DELETE would: true
+     * when a row went, false when there was none (another request had it).
+     *
+     * @param int $meta_id
+     * @return bool
+     */
+    public function fst_test_delete_row( $meta_id ) {
+        $key = array_search( (int) $meta_id, $this->meta_ids, true );
+        if ( false === $key ) {
+            return false;
+        }
+        unset( $this->meta[ $key ], $this->meta_ids[ $key ] );
+        return true;
     }
 
     public function get_id() {
@@ -372,6 +418,53 @@ class WC_Order {
     }
 }
 
+/** @var bool Whether the HPOS order tables are the active store (Automattic\WooCommerce\Utilities\OrderUtil stub). */
+$fst_test_hpos = false;
+
+/** @var callable|null Run once just before a meta row is deleted by id: "another request" between a read and its claim. */
+$fst_test_before_row_delete = null;
+
+/** @var array Every delete of a meta row by id: array( 'cpt' | 'hpos', meta id ). */
+$fst_test_row_deletes = array();
+
+/** Run the one-shot $fst_test_before_row_delete callback, if one is set. */
+function fst_test_run_before_row_delete() {
+    global $fst_test_before_row_delete;
+    if ( $fst_test_before_row_delete ) {
+        $callback                   = $fst_test_before_row_delete;
+        $fst_test_before_row_delete = null;
+        call_user_func( $callback );
+    }
+}
+
+/**
+ * WordPress's delete_metadata_by_mid() for the posts store: true when the
+ * row was there and is gone.
+ */
+function delete_metadata_by_mid( $meta_type, $meta_id ) {
+    global $fst_test_orders, $fst_test_row_deletes;
+    fst_test_run_before_row_delete();
+    $fst_test_row_deletes[] = array( 'cpt', (int) $meta_id );
+    foreach ( $fst_test_orders as $order ) {
+        if ( $order->fst_test_delete_row( $meta_id ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The HPOS order store: delete_meta() answers whether a row went. */
+class FST_Test_Order_Store {
+    public function delete_meta( &$order, $meta ) {
+        global $fst_test_row_deletes;
+        fst_test_run_before_row_delete();
+        $fst_test_row_deletes[] = array( 'hpos', (int) $meta->id );
+        return $order->fst_test_delete_row( $meta->id );
+    }
+}
+
+require_once __DIR__ . '/order-util-stub.php';
+
 // ---------------------------------------------------------------------------
 // In-memory $wpdb.
 // ---------------------------------------------------------------------------
@@ -448,7 +541,36 @@ class FST_Test_WPDB {
         return 1;
     }
 
+    /** @var callable|null Run once before / after the next update of wp_fst_shipments (a box's cost columns). */
+    public $before_update = null;
+    public $after_update  = null;
+
+    /** @var bool The next update of wp_fst_shipments fails (returns false) and writes nothing. */
+    public $fail_next_update = false;
+
     public function update( $table, $data, $where ) {
+        if ( $table === $this->prefix . 'fst_shipments' ) {
+            if ( $this->before_update ) {
+                $callback            = $this->before_update;
+                $this->before_update = null;
+                call_user_func( $callback );
+            }
+            if ( $this->fail_next_update ) {
+                $this->fail_next_update = false;
+                return false;
+            }
+            $result = $this->update_rows( $table, $data, $where );
+            if ( $this->after_update ) {
+                $callback           = $this->after_update;
+                $this->after_update = null;
+                call_user_func( $callback );
+            }
+            return $result;
+        }
+        return $this->update_rows( $table, $data, $where );
+    }
+
+    private function update_rows( $table, $data, $where ) {
         $changed = 0;
         if ( empty( $this->tables[ $table ] ) ) {
             return 0;

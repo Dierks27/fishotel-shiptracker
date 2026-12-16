@@ -29,6 +29,13 @@ class FST_Waiting_Cost {
     const META_DATE   = '_fst_waiting_cost_date';
     const META_BY     = '_fst_waiting_cost_by';
 
+    /**
+     * Order meta on the order a cost waited on: the boxes that took one, so
+     * removing such a box can bring its cost back to wait. A list of
+     * { tracking_number, label_cost, label_source }.
+     */
+    const META_TAKEN = '_fst_waiting_cost_boxes';
+
     /** Orders listed by name on the Analytics page; the rest are counted. */
     const REPORT_LIST_MAX = 20;
 
@@ -156,6 +163,88 @@ class FST_Waiting_Cost {
         foreach ( array( self::META_COST, self::META_SOURCE, self::META_DATE, self::META_BY ) as $key ) {
             $order->delete_meta_data( $key );
         }
+        $order->save();
+    }
+
+    /**
+     * Claim the waiting cost of $order for one box: only one request can
+     * have it, however close together two come (two tabs, a double click).
+     *
+     * The claim is the delete of the `_fst_waiting_cost` meta row by its id
+     * in the active order store, and the request whose delete removed the
+     * row has it (see delete_meta_row()). The other three keys are then
+     * removed through the order object and saved, which also clears
+     * WooCommerce's caches of the order. A request that loses gets null and
+     * writes nothing.
+     *
+     * @param WC_Order $order
+     * @return array|null get() result as it was claimed, or null (nothing waits / taken by another request).
+     */
+    public static function claim( $order ) {
+        $waiting = self::get( $order );
+        if ( ! $waiting || ! method_exists( $order, 'get_meta_data' ) ) {
+            return null;
+        }
+
+        $won = false;
+        foreach ( $order->get_meta_data() as $meta ) {
+            if ( self::META_COST === $meta->key && ! empty( $meta->id ) && self::delete_meta_row( $order, $meta ) ) {
+                $won = true;
+            }
+        }
+        if ( ! $won ) {
+            return null;
+        }
+
+        // The cost row is gone; deleting it again through the object is a
+        // delete of nothing, and keeps a later save() of this object from
+        // writing it back.
+        self::clear( $order );
+
+        return $waiting;
+    }
+
+    /**
+     * Delete one order meta row by its id and say whether this request
+     * removed it. This is the one place the order store is reached past
+     * WC_Order::save_meta_data(), which does the same delete but drops its
+     * answer, and the answer is the claim.
+     *
+     * HPOS: the order data store's delete_meta() — WooCommerce's own DELETE
+     * by meta id on wc_orders_meta, true only when a row went; it also keeps
+     * the posts copy in step when compatibility mode is on and clears the
+     * order caches. Posts store: delete_metadata_by_mid(), which is exactly
+     * what WooCommerce's posts order store calls for this delete; true only
+     * when its DELETE removed the row.
+     *
+     * @param WC_Order $order
+     * @param object   $meta  WC_Meta_Data (id, key, value).
+     * @return bool
+     */
+    private static function delete_meta_row( $order, $meta ) {
+        $hpos = class_exists( 'Automattic\WooCommerce\Utilities\OrderUtil' )
+            && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+
+        if ( $hpos ) {
+            $store = $order->get_data_store();
+            return (bool) $store->delete_meta( $order, (object) array( 'id' => (int) $meta->id, 'key' => $meta->key, 'value' => $meta->value ) );
+        }
+
+        return (bool) delete_metadata_by_mid( 'post', (int) $meta->id );
+    }
+
+    /**
+     * Put a claimed cost back exactly as it was (amount, source, date and
+     * who): the box it was meant for could not be written.
+     *
+     * @param WC_Order $order
+     * @param array    $waiting claim() result.
+     */
+    public static function put_back( $order, array $waiting ) {
+        $order->update_meta_data( self::META_COST, $waiting['label_cost'] );
+        $order->update_meta_data( self::META_SOURCE, null === $waiting['label_source'] ? '' : $waiting['label_source'] );
+        $order->update_meta_data( self::META_DATE, null === $waiting['date'] ? '' : $waiting['date'] );
+        $order->update_meta_data( self::META_BY, (int) $waiting['by'] );
         $order->save();
     }
 
