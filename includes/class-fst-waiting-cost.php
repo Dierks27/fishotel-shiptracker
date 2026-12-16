@@ -249,6 +249,82 @@ class FST_Waiting_Cost {
     }
 
     /**
+     * Note on the order a cost waited on that the box of $tracking_number
+     * took it, so removing that box can bring it back.
+     *
+     * @param WC_Order $order
+     * @param string   $tracking_number
+     * @param array    $waiting What waited (claim() result).
+     */
+    public static function remember_box( $order, $tracking_number, array $waiting ) {
+        $list   = self::forget_from( self::taken_list( $order ), $tracking_number );
+        $list[] = array(
+            'tracking_number' => (string) $tracking_number,
+            'label_cost'      => $waiting['label_cost'],
+            'label_source'    => $waiting['label_source'],
+        );
+        $order->update_meta_data( self::META_TAKEN, $list );
+        $order->save();
+    }
+
+    /**
+     * Whether the box of $tracking_number took a waiting cost of $order.
+     *
+     * @param WC_Order $order
+     * @param string   $tracking_number
+     * @return bool
+     */
+    public static function box_took_cost( $order, $tracking_number ) {
+        return count( self::forget_from( self::taken_list( $order ), $tracking_number ) ) !== count( self::taken_list( $order ) );
+    }
+
+    /**
+     * Forget that the box of $tracking_number took a waiting cost of $order.
+     *
+     * @param WC_Order $order
+     * @param string   $tracking_number
+     */
+    public static function forget_box( $order, $tracking_number ) {
+        $list = self::forget_from( self::taken_list( $order ), $tracking_number );
+        if ( empty( $list ) ) {
+            $order->delete_meta_data( self::META_TAKEN );
+        } else {
+            $order->update_meta_data( self::META_TAKEN, $list );
+        }
+        $order->save();
+    }
+
+    /**
+     * The META_TAKEN list of an order (entries that are not readable left out).
+     *
+     * @param WC_Order $order
+     * @return array[]
+     */
+    private static function taken_list( $order ) {
+        $list = $order->get_meta( self::META_TAKEN );
+        if ( ! is_array( $list ) ) {
+            return array();
+        }
+        return array_values( array_filter( $list, function ( $entry ) {
+            return is_array( $entry ) && isset( $entry['tracking_number'] );
+        } ) );
+    }
+
+    /**
+     * A list without the entries of one tracking number (letter case ignored).
+     *
+     * @param array[] $list
+     * @param string  $tracking_number
+     * @return array[]
+     */
+    private static function forget_from( array $list, $tracking_number ) {
+        $key = FST_Label_Cost::box_key( $tracking_number );
+        return array_values( array_filter( $list, function ( $entry ) use ( $key ) {
+            return FST_Label_Cost::box_key( $entry['tracking_number'] ) !== $key;
+        } ) );
+    }
+
+    /**
      * "$12.50 (EverythingAquatic)" for an order note.
      *
      * @param array $waiting get() result.

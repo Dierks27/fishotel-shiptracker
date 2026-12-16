@@ -362,6 +362,13 @@
 			var button = $(e.currentTarget);
 			var box = button.closest('.fst-waiting-cost');
 			var message = box.find('.fst-waiting-cost-message');
+			var amount = (box.find('.fst-waiting-cost-amount').val() || '').trim();
+
+			// An empty amount on Save is not a removal: Remove is its own button.
+			if (!remove && amount === '') {
+				message.css('color', '#dc3545').text('Type the amount, or use Remove.');
+				return false;
+			}
 
 			box.find('button').prop('disabled', true);
 			message.css('color', '').text('Saving...');
@@ -373,7 +380,7 @@
 					action: 'fst_set_waiting_cost',
 					nonce: fst_admin.nonce,
 					order_id: box.data('order-id'),
-					label_cost: remove ? '' : (box.find('.fst-waiting-cost-amount').val() || '').trim(),
+					label_cost: remove ? '' : amount,
 					label_source: (box.find('.fst-waiting-cost-source').val() || '').trim(),
 				},
 				success: function (response) {
@@ -543,6 +550,16 @@
 				},
 				success: $.proxy(function (response) {
 					if (response.success) {
+						var data = response.data || {};
+						// The box had taken the waiting cost: it waits again (or
+						// went with the box); say so, and show the order as it is now.
+						if (data.message && data.message !== 'Tracking removed.') {
+							alert(data.message);
+						}
+						if (data.waiting_cost_back) {
+							window.location.replace(window.location.href);
+							return;
+						}
 						// Remove shipment item
 						button.closest('.fst-shipment-item').fadeOut(300, function () {
 							$(this).remove();

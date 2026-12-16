@@ -1197,6 +1197,7 @@ class FST_Order {
      * @param string   $tracking_number
      */
     private function move_waiting_cost( $order, array $waiting, $tracking_number ) {
+        FST_Waiting_Cost::remember_box( $order, $tracking_number, $waiting );
         $order->add_order_note(
             sprintf( 'ShipTracker: the waiting shipping cost %s moved to tracking number %s.', FST_Waiting_Cost::note_text( $waiting ), $tracking_number ),
             false
@@ -1226,6 +1227,117 @@ class FST_Order {
             }
         }
         return null;
+    }
+
+    /**
+     * The order named by `waiting_from_order_id`: the shipment's own order
+     * or the combined (fulfillment) order it went out with.
+     *
+     * @param WC_Order|false $order The shipment's order.
+     * @param mixed          $from  The id that was sent.
+     * @return WC_Order|WP_Error fst_invalid_waiting_order
+     */
+    private function named_waiting_holder( $order, $from ) {
+        $from_id = is_scalar( $from ) && ctype_digit( trim( (string) $from ) ) ? (int) trim( (string) $from ) : 0;
+        $allowed = array();
+        if ( $order ) {
+            $allowed[] = (int) $order->get_id();
+            $wrapper   = absint( $order->get_meta( '_fishotel_fulfilled_by_order' ) );
+            if ( $wrapper ) {
+                $allowed[] = $wrapper;
+            }
+        }
+        $holder = $from_id && in_array( $from_id, $allowed, true ) ? wc_get_order( $from_id ) : false;
+        if ( ! $holder ) {
+            return new WP_Error( 'fst_invalid_waiting_order', 'That shipping cost does not belong to this box\'s order or its combined order.' );
+        }
+        return $holder;
+    }
+
+    /**
+     * Remove one shipment row — the service behind the fst_remove_tracking
+     * AJAX action. When it was the LAST row of a box that took a waiting
+     * cost (FST_Waiting_Cost::remember_box()), the box's label cost as it
+     * is now waits on that order again, with a private note and
+     * `fst_waiting_cost_saved` — unless another cost already waits there:
+     * then it goes with the box and the note says so.
+     *
+     * @param int $shipment_id
+     * @return array message, shipment_id, tracking_number, waiting_cost_back (bool),
+     *               waiting_cost_order_id (int, 0 = none), waiting_cost (describe() of that order, or null).
+     */
+    public function remove_tracking( $shipment_id ) {
+        $shipment_id = absint( $shipment_id );
+        $row         = FST_Shipment::get( $shipment_id );
+        $box         = $row && ! FST_Shipment::is_letter( $row ) ? FST_Shipment::get_box_cost( $row->tracking_number ) : null;
+        $deleted     = FST_Shipment::delete( $shipment_id );
+
+        $result = array(
+            'message'               => 'Tracking removed.',
+            'shipment_id'           => $shipment_id,
+            'tracking_number'       => $row ? (string) $row->tracking_number : '',
+            'waiting_cost_back'     => false,
+            'waiting_cost_order_id' => 0,
+            'waiting_cost'          => null,
+        );
+
+        if ( $deleted && $box && ! FST_Shipment::get_all_by_tracking( $row->tracking_number ) ) {
+            $result = $this->waiting_cost_from_removed_box( $row, $box, $result );
+        }
+
+        return $result;
+    }
+
+    /**
+     * The last row of a box is gone: bring back the waiting cost it took.
+     *
+     * @param object $row    The removed row.
+     * @param array  $box    get_box_cost() of the box before it went.
+     * @param array  $result remove_tracking() result so far.
+     * @return array
+     */
+    private function waiting_cost_from_removed_box( $row, array $box, array $result ) {
+        $order  = wc_get_order( $row->order_id );
+        $holder = null;
+        $candidates = array( $order );
+        if ( $order ) {
+            $wrapper_id = absint( $order->get_meta( '_fishotel_fulfilled_by_order' ) );
+            if ( $wrapper_id && $wrapper_id !== (int) $order->get_id() ) {
+                $candidates[] = wc_get_order( $wrapper_id );
+            }
+        }
+        foreach ( $candidates as $candidate ) {
+            if ( $candidate && FST_Waiting_Cost::box_took_cost( $candidate, $row->tracking_number ) ) {
+                $holder = $candidate;
+                break;
+            }
+        }
+        if ( ! $holder ) {
+            return $result;
+        }
+
+        FST_Waiting_Cost::forget_box( $holder, $row->tracking_number );
+        if ( null === $box['label_cost'] ) {
+            return $result; // Cleared by hand since: nothing to bring back.
+        }
+
+        $text = FST_Waiting_Cost::note_text( array( 'label_cost' => $box['label_cost'], 'label_source' => $box['label_source'] ) );
+        if ( FST_Waiting_Cost::get( $holder ) ) {
+            $holder->add_order_note( sprintf( 'ShipTracker: the box %s was removed. Its shipping cost %s went with it: another shipping cost is already waiting on this order.', $row->tracking_number, $text ), false );
+            $result['message'] .= sprintf( ' Its shipping cost %s went with it: another shipping cost is already waiting on this order.', $text );
+            return $result;
+        }
+
+        FST_Waiting_Cost::write( $holder, $box['label_cost'], $box['label_source'] );
+        $holder->add_order_note( sprintf( 'ShipTracker: the box %s was removed. Its shipping cost %s waits for a tracking number again.', $row->tracking_number, $text ), false );
+        $now = FST_Waiting_Cost::describe( $holder );
+        do_action( 'fst_waiting_cost_saved', (int) $holder->get_id(), $now, null );
+
+        $result['message']              .= sprintf( ' Its shipping cost %s waits for a tracking number again.', $text );
+        $result['waiting_cost_back']     = true;
+        $result['waiting_cost_order_id'] = (int) $holder->get_id();
+        $result['waiting_cost']          = $now;
+        return $result;
     }
 
     /**
@@ -1857,7 +1969,20 @@ class FST_Order {
             if ( self::box_has_label_cost( $shipment->tracking_number ) ) {
                 return new WP_Error( 'fst_box_has_cost', 'This box already has a label cost. Change it there, or remove it first.' );
             }
-            $holder = $this->waiting_cost_holder( $shipment_order );
+            // The order whose cost the screen showed, when it says (a
+            // combined order's card): that one, and no other.
+            $from = isset( $args['waiting_from_order_id'] ) && '' !== (string) $args['waiting_from_order_id'] ? $args['waiting_from_order_id'] : null;
+            if ( null !== $from ) {
+                $holder = $this->named_waiting_holder( $shipment_order, $from );
+                if ( is_wp_error( $holder ) ) {
+                    return $holder;
+                }
+                if ( ! FST_Waiting_Cost::get( $holder ) ) {
+                    $holder = null;
+                }
+            } else {
+                $holder = $this->waiting_cost_holder( $shipment_order );
+            }
             if ( ! $holder ) {
                 return new WP_Error( 'fst_no_waiting_cost', 'No shipping cost is waiting on this order.' );
             }
@@ -2231,6 +2356,9 @@ class FST_Order {
         if ( isset( $_POST['use_waiting_cost'] ) && is_scalar( $_POST['use_waiting_cost'] ) ) {
             $args['use_waiting_cost'] = sanitize_text_field( wp_unslash( $_POST['use_waiting_cost'] ) );
         }
+        if ( isset( $_POST['waiting_from_order_id'] ) && is_scalar( $_POST['waiting_from_order_id'] ) ) {
+            $args['waiting_from_order_id'] = sanitize_text_field( wp_unslash( $_POST['waiting_from_order_id'] ) );
+        }
 
         $result = $this->set_label_cost( $shipment_id, $args );
 
@@ -2242,7 +2370,8 @@ class FST_Order {
     }
 
     /**
-     * AJAX: Remove tracking from an order.
+     * AJAX: Remove tracking from an order. Success data: remove_tracking()'s
+     * result (message, waiting_cost_back, ...).
      */
     public function ajax_remove_tracking() {
         check_ajax_referer( 'fst_nonce', 'nonce' );
@@ -2256,8 +2385,7 @@ class FST_Order {
             wp_send_json_error( 'Shipment ID required.' );
         }
 
-        FST_Shipment::delete( $shipment_id );
-        wp_send_json_success( 'Tracking removed.' );
+        wp_send_json_success( $this->remove_tracking( $shipment_id ) );
     }
 
     /**

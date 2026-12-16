@@ -542,13 +542,13 @@ foreach ( array( 'fst_order_has_ship_mode' => 409, 'fst_cost_waiting' => 409, 'f
 }
 
 // ---------------------------------------------------------------------------
-echo "Removing the box that took it\n";
+echo "Removing the box that took it, row by row (the model only)\n";
 // ---------------------------------------------------------------------------
 
 foreach ( fst_test_rows_of( '1ZTEST4' ) as $row ) {
     FST_Shipment::delete( $row['id'] );
 }
-fst_assert_same( array( null, null ), array( FST_Shipment::get_box_cost( '1ZTEST4' ), FST_Waiting_Cost::get( 1300 ) ), 'the cost goes with the box; it does not come back to wait' );
+fst_assert_same( array( null, null ), array( FST_Shipment::get_box_cost( '1ZTEST4' ), FST_Waiting_Cost::get( 1300 ) ), 'FST_Shipment::delete() alone leaves the order alone (the remove action, FST_Order::remove_tracking(), brings it back: waiting-cost-remove-test.php)' );
 
 // ---------------------------------------------------------------------------
 echo "Analytics: costs waiting for a tracking number\n";

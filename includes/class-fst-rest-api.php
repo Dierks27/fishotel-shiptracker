@@ -279,7 +279,8 @@ class FST_REST_API {
      * POST /shipment/{id}/cost
      *
      * Body: any of label_cost, box_weight, box_dims, label_source, materials,
-     * use_waiting_cost (the box takes the cost waiting on its order).
+     * use_waiting_cost (the box takes the cost waiting on its order) and
+     * waiting_from_order_id (which order's cost: its own or its combined order).
      * A key sent with an empty value (or JSON null) clears that field; a key
      * that is not sent is left as it is. Delegates to
      * FST_Order::set_label_cost(), which writes to the box of the shipment's
@@ -287,7 +288,7 @@ class FST_REST_API {
      */
     public function set_shipment_cost( $request ) {
         $args = array();
-        foreach ( array_merge( FST_Label_Cost::FIELDS, array( 'materials', 'use_waiting_cost' ) ) as $field ) {
+        foreach ( array_merge( FST_Label_Cost::FIELDS, array( 'materials', 'use_waiting_cost', 'waiting_from_order_id' ) ) as $field ) {
             // has_param(), not get_param(): an explicit null must count as sent.
             if ( $request->has_param( $field ) ) {
                 $args[ $field ] = $request->get_param( $field );
