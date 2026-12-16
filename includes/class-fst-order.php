@@ -155,6 +155,16 @@ class FST_Order {
                 <?php $this->render_ship_mode( $order ); ?>
             <?php endif; ?>
 
+            <?php
+            // A shipping cost known before the tracking number (a supplier's
+            // box). Not for an order with no box of its own.
+            $has_own_box = $order && 'label' === FST_Ship_Mode::get( $order )['mode'];
+            $waiting     = $has_own_box ? FST_Waiting_Cost::get( $order ) : null;
+            if ( $has_own_box ) {
+                $this->render_waiting_cost( $order, $waiting );
+            }
+            ?>
+
             <!-- Add new tracking form -->
             <div class="fst-add-tracking-form">
                 <?php
@@ -230,6 +240,14 @@ class FST_Order {
                 <div id="fst-add-cost-fields" style="margin-bottom: 8px;">
                     <p style="margin: 0 0 6px; font-weight: 600; font-size: 12px;">What this box cost to ship (optional):</p>
                     <?php $this->render_cost_inputs( array(), true ); ?>
+                    <?php if ( $waiting ) : ?>
+                        <p style="margin: 0 0 6px; font-size: 12px;">
+                            <label>
+                                <input type="checkbox" id="fst-use-waiting-cost" name="fst_use_waiting_cost" value="1">
+                                Use the waiting cost <?php echo wp_kses_post( wc_price( $waiting['label_cost'] ) ); ?>
+                            </label>
+                        </p>
+                    <?php endif; ?>
                 </div>
                 <button type="button" id="fst-add-tracking-btn" class="button button-primary widefat">
                     Add Tracking Info
@@ -415,6 +433,60 @@ class FST_Order {
                     In the box of order #<?php echo esc_html( $state['with_order_number'] ); ?>
                 <?php endif; ?>
             </span>
+        </div>
+        <?php
+    }
+
+    /**
+     * Render "Shipping cost known before the tracking number": what waits
+     * (FST_Waiting_Cost), and an amount + source to save, change or remove
+     * it. The inputs have no form names, so the order form never posts them;
+     * admin.js sends them to fst_set_waiting_cost.
+     *
+     * @param WC_Order   $order
+     * @param array|null $waiting FST_Waiting_Cost::get() result.
+     */
+    private function render_waiting_cost( $order, $waiting ) {
+        $sources  = FST_Settings::get_label_sources();
+        $order_id = (int) $order->get_id();
+        $source   = $waiting && null !== $waiting['label_source'] ? $waiting['label_source'] : '';
+        ?>
+        <div class="fst-waiting-cost" data-order-id="<?php echo esc_attr( $order_id ); ?>" style="margin-bottom: 10px; padding: 8px; background: #f9f9f9; border: 1px solid #e0e0e0; border-radius: 4px;">
+            <p style="margin: 0 0 6px; font-weight: 600; font-size: 12px;">Shipping cost known before the tracking number</p>
+            <?php if ( $waiting ) : ?>
+                <p class="fst-waiting-cost-now" style="margin: 0 0 6px; font-size: 12px;">
+                    Waiting for a tracking number: <?php echo wp_kses_post( wc_price( $waiting['label_cost'] ) ); ?>
+                    <?php echo '' !== $source ? ' &middot; ' . esc_html( $source ) : ''; ?>
+                    <?php echo $waiting['date'] ? ' &middot; saved ' . esc_html( FST_Waiting_Cost::show_date( $waiting['date'] ) ) : ''; ?>
+                </p>
+            <?php endif; ?>
+            <p style="margin: 0 0 6px;">
+                <label for="fst-waiting-cost-amount-<?php echo esc_attr( $order_id ); ?>" style="display: block; font-size: 12px;">Shipping cost ($)</label>
+                <input type="text" id="fst-waiting-cost-amount-<?php echo esc_attr( $order_id ); ?>" class="fst-waiting-cost-amount widefat" inputmode="decimal"
+                       placeholder="e.g. 12.50" value="<?php echo esc_attr( $waiting ? $waiting['label_cost'] : '' ); ?>">
+            </p>
+            <p style="margin: 0 0 6px;">
+                <label for="fst-waiting-cost-source-<?php echo esc_attr( $order_id ); ?>" style="display: block; font-size: 12px;">Bought through</label>
+                <?php if ( ! empty( $sources ) ) : ?>
+                    <select id="fst-waiting-cost-source-<?php echo esc_attr( $order_id ); ?>" class="fst-waiting-cost-source widefat">
+                        <option value="">&mdash;</option>
+                        <?php foreach ( $sources as $saved_source ) : ?>
+                            <option value="<?php echo esc_attr( $saved_source ); ?>" <?php selected( $saved_source, $source ); ?>><?php echo esc_html( $saved_source ); ?></option>
+                        <?php endforeach; ?>
+                        <?php if ( '' !== $source && ! in_array( $source, $sources, true ) ) : ?>
+                            <option value="<?php echo esc_attr( $source ); ?>" selected><?php echo esc_html( $source ); ?></option>
+                        <?php endif; ?>
+                    </select>
+                <?php else : ?>
+                    <input type="text" id="fst-waiting-cost-source-<?php echo esc_attr( $order_id ); ?>" class="fst-waiting-cost-source widefat" maxlength="40" value="<?php echo esc_attr( $source ); ?>">
+                <?php endif; ?>
+            </p>
+            <button type="button" class="button button-small fst-waiting-cost-save">Save</button>
+            <?php if ( $waiting ) : ?>
+                <button type="button" class="button button-small fst-waiting-cost-remove">Remove</button>
+            <?php endif; ?>
+            <span class="fst-waiting-cost-message" style="margin-left: 6px; font-size: 12px;" aria-live="polite"></span>
+            <p style="margin: 6px 0 0; font-size: 11px; color: #666;">The cost waits here until you add the tracking number.</p>
         </div>
         <?php
     }

@@ -20,6 +20,21 @@
 			// AJAX add tracking
 			$(document).on('click', '#fst-add-tracking-btn', $.proxy(this.addTracking, this));
 
+			// The shipping cost that waits for its tracking number.
+			$(document).on('click', '.fst-waiting-cost-save', $.proxy(function (e) { this.saveWaitingCost(e, false); }, this));
+			$(document).on('click', '.fst-waiting-cost-remove', $.proxy(function (e) { this.saveWaitingCost(e, true); }, this));
+			$(document).on('keypress', '.fst-waiting-cost input', function (e) {
+				// Enter saves the cost instead of submitting the order form.
+				if (e.which === 13) {
+					e.preventDefault();
+					$(this).closest('.fst-waiting-cost').find('.fst-waiting-cost-save').trigger('click');
+				}
+			});
+			// "Use the waiting cost": the add form's own label cost is not sent.
+			$(document).on('change', '#fst-use-waiting-cost', function () {
+				$('#fst-add-cost-fields .fst-cost-amount').prop('disabled', $(this).is(':checked'));
+			});
+
 			// AJAX remove tracking
 			$(document).on('click', '.fst-remove-btn', $.proxy(this.removeTracking, this));
 
@@ -180,24 +195,31 @@
 				return false;
 			}
 
+			// The four optional cost fields ride along; empty ones record nothing.
+			var data = $.extend(
+				{
+					action: 'fst_add_tracking',
+					nonce: fst_admin.nonce,
+					order_id: orderId,
+					tracking_number: trackingNumber,
+					carrier: carrier,
+					line_item_ids: checkedItems,
+				},
+				this.readCostFields($('#fst-add-cost-fields'))
+			);
+			// The waiting cost goes on this box: the typed label cost is left out.
+			if ($('#fst-use-waiting-cost').is(':checked')) {
+				data.use_waiting_cost = '1';
+				delete data.label_cost;
+			}
+
 			button.prop('disabled', true).text('Adding...');
 			messageBox.hide();
 
 			$.ajax({
 				url: fst_admin.ajax_url,
 				type: 'POST',
-				// The four optional cost fields ride along; empty ones record nothing.
-				data: $.extend(
-					{
-						action: 'fst_add_tracking',
-						nonce: fst_admin.nonce,
-						order_id: orderId,
-						tracking_number: trackingNumber,
-						carrier: carrier,
-						line_item_ids: checkedItems,
-					},
-					this.readCostFields($('#fst-add-cost-fields'))
-				),
+				data: data,
 				success: function (response) {
 					if (response && response.success) {
 						showMessage('success', response.data.message || 'Tracking added.');
@@ -323,6 +345,53 @@
 				},
 				complete: function () {
 					button.prop('disabled', false);
+				},
+			});
+
+			return false;
+		},
+
+		/**
+		 * Save (or, with remove, take away) the shipping cost that waits on
+		 * the order for its tracking number.
+		 */
+		saveWaitingCost: function (e, remove) {
+			e.preventDefault();
+			e.stopPropagation();
+
+			var button = $(e.currentTarget);
+			var box = button.closest('.fst-waiting-cost');
+			var message = box.find('.fst-waiting-cost-message');
+
+			box.find('button').prop('disabled', true);
+			message.css('color', '').text('Saving...');
+
+			$.ajax({
+				url: fst_admin.ajax_url,
+				type: 'POST',
+				data: {
+					action: 'fst_set_waiting_cost',
+					nonce: fst_admin.nonce,
+					order_id: box.data('order-id'),
+					label_cost: remove ? '' : (box.find('.fst-waiting-cost-amount').val() || '').trim(),
+					label_source: (box.find('.fst-waiting-cost-source').val() || '').trim(),
+				},
+				success: function (response) {
+					if (response && response.success) {
+						message.css('color', '#1e7e34').text(response.data.message || 'Saved.');
+						window.location.replace(window.location.href);
+					} else {
+						var errMsg = (response && response.data && response.data.message)
+							? response.data.message
+							: (response && response.data ? response.data : 'Unknown error.');
+						message.css('color', '#dc3545').text(errMsg);
+					}
+				},
+				error: function (xhr) {
+					message.css('color', '#dc3545').text('Request failed (' + (xhr.status || 'network error') + ').');
+				},
+				complete: function () {
+					box.find('button').prop('disabled', false);
 				},
 			});
 

@@ -2,6 +2,17 @@
 
 All notable changes to FisHotel ShipTracker will be documented in this file.
 
+## [1.10.2]
+
+A shipping cost that waits for its tracking number. For boxes a supplier packs and ships: the price of the shipping is known when the order is placed with the supplier, the tracking number comes days later (sometimes two, when part of the order follows on backorder). No database change (still 1.5.0), no carrier call, nothing sent to customers, no order status change.
+
+- **Save the cost on the order first.** `FST_Order::set_waiting_cost()` (AJAX `fst_set_waiting_cost`, REST `POST /fst/v1/order/{id}/waiting-cost`) keeps an amount and where it was bought as order meta (`_fst_waiting_cost`, `_fst_waiting_cost_source`, `_fst_waiting_cost_date`, `_fst_waiting_cost_by`, through the order object). The amount is read like a box's label cost; an empty amount removes it. One per order at a time; an order that already has boxes may get one (the rest that follows). A local pickup or an order that went in another order's box has no box of its own and is refused (`fst_order_has_ship_mode`, 409); and such a mark is refused while a cost waits (`fst_cost_waiting`, 409). Each save, change or removal leaves a private order note. Read it with `FST_Waiting_Cost::describe( $order )`.
+- **The box takes it when asked.** `use_waiting_cost` on adding tracking (`fst_add_tracking`, `POST /fst/v1/shipment`) puts the waiting amount (and its source, unless the call names one) on the new box, once per tracking number as always, and removes it from the order with a note. With a typed cost as well it is refused before anything is written (`fst_two_costs`). With nothing waiting, or a box that already has a cost, the tracking is added and nothing moves. Without `use_waiting_cost` nothing changes: a script that does not send it never takes a waiting cost. The same on a box that has no cost yet: `use_waiting_cost` on `fst_set_label_cost` / `POST /shipment/{id}/cost` (also a combined order's cost from a source order's box); refusals `fst_box_has_cost` (409), `fst_no_waiting_cost`, `fst_two_costs`.
+- **Two actions for other plugins:** `fst_waiting_cost_saved` ( order id, now, before ) after a save or removal, and `fst_tracking_added` ( rows, result, args ) once after every successful add (AJAX, REST and the order form's own save), with each row's order, shipment id, tracking number and the lines it covers.
+- `GET /fst/v1/order/{id}/shipments` carries `waiting_cost`. Analytics → Box Costs lists "Costs waiting for a tracking number" (how many, the total, the 20 oldest), whatever the date range; a waiting cost is in no other figure until it is on a box.
+- The plugin's own Shipment Tracking box: a row to save, change or remove the waiting cost, and "Use the waiting cost" on the add form.
+- Tests: `tests/waiting-cost-test.php`.
+
 ## [1.10.1]
 
 From 1.10.1 on, updating and pressing Activate never start anything you pay for. **For the update to 1.10.1 itself, use "update now" in ShipTracker's row on the Plugins page (or Dashboard > Updates).** No database change (still 1.5.0).
