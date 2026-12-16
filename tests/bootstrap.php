@@ -80,6 +80,36 @@ function add_filter() {
     return true;
 }
 
+/** @var array Every do_action() call: array( hook, array of arguments ). */
+$fst_test_actions = array();
+
+/** @var array hook => callable run by do_action() with its arguments, so a test can look at that moment. */
+$fst_test_action_callbacks = array();
+
+if ( ! function_exists( 'do_action' ) ) {
+    function do_action( $hook, ...$args ) {
+        global $fst_test_actions, $fst_test_action_callbacks;
+        $fst_test_actions[] = array( $hook, $args );
+        if ( isset( $fst_test_action_callbacks[ $hook ] ) ) {
+            call_user_func_array( $fst_test_action_callbacks[ $hook ], $args );
+        }
+    }
+}
+
+/**
+ * The do_action() calls of one hook, oldest first: a list of argument lists.
+ */
+function fst_test_actions_of( $hook ) {
+    global $fst_test_actions;
+    $calls = array();
+    foreach ( $fst_test_actions as $call ) {
+        if ( $call[0] === $hook ) {
+            $calls[] = $call[1];
+        }
+    }
+    return $calls;
+}
+
 function wp_parse_args( $args, $defaults = array() ) {
     return array_merge( $defaults, (array) $args );
 }
@@ -99,13 +129,15 @@ function wc_get_order( $order_id ) {
 }
 
 /**
- * The one shape the plugin uses: orders whose meta_key equals meta_value, as ids.
+ * The two shapes the plugin uses, as ids: orders whose meta_key equals
+ * meta_value, or (meta_compare EXISTS) orders that have meta_key at all.
  */
 function wc_get_orders( $args ) {
     global $fst_test_orders;
-    $ids = array();
+    $ids    = array();
+    $exists = isset( $args['meta_compare'] ) && 'EXISTS' === $args['meta_compare'];
     foreach ( $fst_test_orders as $order_id => $order ) {
-        if ( (string) $order->get_meta( $args['meta_key'] ) === (string) $args['meta_value'] ) {
+        if ( $exists ? $order->has_meta( $args['meta_key'] ) : (string) $order->get_meta( $args['meta_key'] ) === (string) $args['meta_value'] ) {
             $ids[] = $order_id;
         }
     }
@@ -270,6 +302,23 @@ class WC_Order {
 
     public function get_meta( $key ) {
         return isset( $this->meta[ $key ] ) ? $this->meta[ $key ] : '';
+    }
+
+    /** Whether the order has a meta row under $key (what a meta EXISTS query finds). */
+    public function has_meta( $key ) {
+        return array_key_exists( $key, $this->meta );
+    }
+
+    /** @var string What the customer paid for shipping, and how much of it was refunded. */
+    public $shipping_total    = '0.00';
+    public $shipping_refunded = 0;
+
+    public function get_shipping_total() {
+        return $this->shipping_total;
+    }
+
+    public function get_total_shipping_refunded() {
+        return $this->shipping_refunded;
     }
 
     public function get_items() {
@@ -581,6 +630,7 @@ require_once ABSPATH . 'includes/carriers/class-fst-carrier-usps.php';
 require_once ABSPATH . 'includes/class-fst-label-cost.php';
 require_once ABSPATH . 'includes/class-fst-supplies.php';
 require_once ABSPATH . 'includes/class-fst-ship-mode.php';
+require_once ABSPATH . 'includes/class-fst-waiting-cost.php';
 require_once ABSPATH . 'includes/class-fst-shipment.php';
 require_once ABSPATH . 'includes/class-fst-settings.php';
 require_once ABSPATH . 'includes/class-fst-order.php';

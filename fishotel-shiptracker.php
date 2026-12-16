@@ -135,6 +135,7 @@ final class FisHotel_ShipTracker {
         require_once FST_PLUGIN_DIR . 'includes/class-fst-label-cost.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-supplies.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-ship-mode.php';
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-waiting-cost.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-tracker.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-order.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-settings.php';

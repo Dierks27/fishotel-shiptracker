@@ -1146,7 +1146,11 @@ class FST_Label_Cost {
      * @param string $date_from Y-m-d or ''.
      * @param string $date_to   Y-m-d or ''.
      * @return array build_report(), plus `supplies`
-     *               (FST_Supplies::build_supplies_report()).
+     *               (FST_Supplies::build_supplies_report()) and, since 1.10.2,
+     *               `waiting_costs` (FST_Waiting_Cost::build_report(): orders,
+     *               total, list, more) — every order whose shipping cost waits
+     *               for a tracking number, whatever the date range. Such a cost
+     *               is in no other figure until it is on a box.
      */
     public static function get_report( $date_from = '', $date_to = '' ) {
         $data   = FST_Shipment::get_cost_report_rows( $date_from, $date_to );
@@ -1207,6 +1211,8 @@ class FST_Label_Cost {
             $date_from,
             $date_to
         );
+
+        $report['waiting_costs'] = FST_Waiting_Cost::build_report( FST_Waiting_Cost::get_waiting_orders() );
 
         return $report;
     }

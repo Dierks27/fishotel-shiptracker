@@ -22,6 +22,7 @@ class FST_Order {
         add_action( 'wp_ajax_fst_recheck_tracking', array( $this, 'ajax_recheck_tracking' ) );
         add_action( 'wp_ajax_fst_set_label_cost', array( $this, 'ajax_set_label_cost' ) );
         add_action( 'wp_ajax_fst_set_ship_mode', array( $this, 'ajax_set_ship_mode' ) );
+        add_action( 'wp_ajax_fst_set_waiting_cost', array( $this, 'ajax_set_waiting_cost' ) );
 
         // Add shipments column to WooCommerce orders list.
         add_filter( 'manage_edit-shop_order_columns', array( $this, 'add_orders_column' ) );
@@ -587,6 +588,9 @@ class FST_Order {
         if ( isset( $_POST['materials'] ) ) {
             $args['materials'] = wp_unslash( $_POST['materials'] ); // phpcs:ignore WordPress.Security -- validated by FST_Supplies::normalize_materials().
         }
+        if ( isset( $_POST['use_waiting_cost'] ) && is_scalar( $_POST['use_waiting_cost'] ) ) {
+            $args['use_waiting_cost'] = sanitize_text_field( wp_unslash( $_POST['use_waiting_cost'] ) );
+        }
 
         $result = $this->add_tracking( $args );
 
@@ -716,7 +720,21 @@ class FST_Order {
      * a heat pack or its ice packs when the order's weather action asks for
      * them. When it is present it is taken as sent (null = record nothing).
      *
-     * @param array $args See normalize_add_tracking_args(); plus `materials`.
+     * Since 1.10.2 the optional `use_waiting_cost` (true / "1"): take the
+     * shipping cost waiting on the order the call names (FST_Waiting_Cost)
+     * for this box — its amount, and its source unless the call sends one —
+     * and remove it from the order, with a note. Sent together with a
+     * label_cost of its own: refused (fst_two_costs) before anything is
+     * written. Nothing waiting, or the tracking number's box already has a
+     * label cost: the tracking is added and nothing moves. Without the
+     * argument a waiting cost is never touched.
+     *
+     * After a successful add the action `fst_tracking_added` runs once with
+     * ( $rows, $result, $args ): $rows = [ { order_id, shipment_id,
+     * tracking_number, line_item_ids (int[], or null = every line of its
+     * order) } ] for every row this call made.
+     *
+     * @param array $args See normalize_add_tracking_args(); plus `materials`, `use_waiting_cost`.
      * @return array|WP_Error {
      *     @type string $message           Human-readable summary (what the meta box shows).
      *     @type int    $shipment_id       First created shipment id.
@@ -726,8 +744,10 @@ class FST_Order {
      *     @type string $carrier           Resolved carrier slug.
      *     @type array  $shipments         Per-shipment summary after the first poll / EasyPost registration.
      *     @type array  $order_statuses    order_id => WooCommerce status after the transition.
+     *     @type bool   $waiting_cost_used Whether the waiting cost went on this box.
+     *     @type array|null $waiting_cost  What waits on the named order now (FST_Waiting_Cost::describe()).
      * }
-     * Error codes: fst_missing_args, fst_invalid_ship_date, fst_invalid_label_cost,
+     * Error codes: fst_two_costs, fst_missing_args, fst_invalid_ship_date, fst_invalid_label_cost,
      * fst_invalid_box_weight, fst_invalid_box_dims, fst_invalid_materials,
      * fst_unknown_supply, fst_no_items, fst_nothing_added (bad input),
      * fst_order_not_found, fst_duplicate_tracking, fst_create_failed.
@@ -742,6 +762,13 @@ class FST_Order {
         $letter_barcode = self::refuse_letter_barcode( $normalized['tracking_number'] );
         if ( is_wp_error( $letter_barcode ) ) {
             return $letter_barcode;
+        }
+
+        // A cost typed for this box and the waiting one: which is meant is
+        // not clear, so nothing is written.
+        $use_waiting = isset( $args['use_waiting_cost'] ) && FST_Waiting_Cost::is_truthy( $args['use_waiting_cost'] );
+        if ( $use_waiting && null !== $normalized['label_cost'] ) {
+            return new WP_Error( 'fst_two_costs', 'Type a cost or use the waiting one, not both.' );
         }
 
         $order_id        = $normalized['order_id'];
@@ -790,6 +817,7 @@ class FST_Order {
         }
 
         $shipment_ids = array();
+        $created_rows = array();
         $failures     = array();
         $skipped      = array();
         $fish_count   = 0;
@@ -868,6 +896,7 @@ class FST_Order {
             }
 
             $shipment_ids[] = $shipment_id;
+            $created_rows[] = self::added_row( $target_id, $shipment_id, $tracking_number, $items_for_this_order );
 
             // The fish in this box: the quantities of the items it holds.
             $fish_count += FST_Supplies::fish_count( $source_order, ! empty( $items_for_this_order ) ? $items_for_this_order : null );
@@ -923,8 +952,19 @@ class FST_Order {
                 $cost_fields[ $field ] = $normalized[ $field ];
             }
         }
+
+        // The cost that waited on the named order, when asked for.
+        $waiting_holder = $use_waiting ? wc_get_order( $order_id ) : false;
+        $waiting        = $waiting_holder ? $this->waiting_cost_for_box( $waiting_holder, $tracking_number ) : null;
+        if ( $waiting ) {
+            $cost_fields = self::with_waiting_cost( $cost_fields, $waiting );
+        }
+
         if ( ! empty( $cost_fields ) ) {
             FST_Shipment::set_box_cost( $tracking_number, $cost_fields, $shipment_ids[0] );
+        }
+        if ( $waiting ) {
+            $this->move_waiting_cost( $waiting_holder, $waiting, $tracking_number );
         }
 
         // Materials: what was sent, or — nothing sent and a standard box
@@ -964,7 +1004,7 @@ class FST_Order {
             }
         }
 
-        return array(
+        $result = array(
             'message'           => count( $shipment_ids ) > 1
                 ? sprintf( 'Tracking added to %d source orders.', count( $shipment_ids ) )
                 : 'Tracking added successfully!',
@@ -975,7 +1015,105 @@ class FST_Order {
             'carrier'           => $carrier,
             'shipments'         => $shipments,
             'order_statuses'    => $order_statuses,
+            'waiting_cost_used' => (bool) $waiting,
+            'waiting_cost'      => FST_Waiting_Cost::describe( $order_id ),
         );
+
+        do_action( 'fst_tracking_added', $created_rows, $result, $args );
+
+        return $result;
+    }
+
+    /**
+     * One entry of the `fst_tracking_added` list.
+     *
+     * @param int    $order_id
+     * @param int    $shipment_id
+     * @param string $tracking_number
+     * @param array  $line_item_ids The row's lines; empty = every line of its order (stored NULL).
+     * @return array order_id, shipment_id, tracking_number, line_item_ids (int[] or null).
+     */
+    private static function added_row( $order_id, $shipment_id, $tracking_number, array $line_item_ids ) {
+        return array(
+            'order_id'        => (int) $order_id,
+            'shipment_id'     => (int) $shipment_id,
+            'tracking_number' => (string) $tracking_number,
+            'line_item_ids'   => ! empty( $line_item_ids ) ? array_values( array_map( 'intval', $line_item_ids ) ) : null,
+        );
+    }
+
+    /**
+     * The cost waiting on $order, when the box of $tracking_number may take
+     * it: null when nothing waits or the box already has a label cost.
+     *
+     * @param WC_Order $order
+     * @param string   $tracking_number
+     * @return array|null FST_Waiting_Cost::get() result.
+     */
+    private function waiting_cost_for_box( $order, $tracking_number ) {
+        $waiting = FST_Waiting_Cost::get( $order );
+        if ( ! $waiting ) {
+            return null;
+        }
+        $box = FST_Shipment::get_box_cost( $tracking_number );
+        return $box && null !== $box['label_cost'] ? null : $waiting;
+    }
+
+    /**
+     * Cost fields for a box with the waiting amount, and its source unless
+     * the fields already name one.
+     *
+     * @param array $cost_fields Field => value.
+     * @param array $waiting     FST_Waiting_Cost::get() result.
+     * @return array
+     */
+    private static function with_waiting_cost( array $cost_fields, array $waiting ) {
+        $cost_fields['label_cost'] = $waiting['label_cost'];
+        if ( ! array_key_exists( 'label_source', $cost_fields ) && null !== $waiting['label_source'] ) {
+            $cost_fields['label_source'] = $waiting['label_source'];
+        }
+        return $cost_fields;
+    }
+
+    /**
+     * The waiting cost is on a box now: remove it from the order, with a
+     * private note naming the tracking number.
+     *
+     * @param WC_Order $order   The order it waited on.
+     * @param array    $waiting What waited.
+     * @param string   $tracking_number
+     */
+    private function move_waiting_cost( $order, array $waiting, $tracking_number ) {
+        FST_Waiting_Cost::clear( $order );
+        $order->add_order_note(
+            sprintf( 'ShipTracker: the waiting shipping cost %s moved to tracking number %s.', FST_Waiting_Cost::note_text( $waiting ), $tracking_number ),
+            false
+        );
+    }
+
+    /**
+     * The order whose waiting cost a box of $order may take: $order itself
+     * when a cost waits on it, else the combined (fulfillment) order it
+     * went out with (`_fishotel_fulfilled_by_order`) when one waits there.
+     *
+     * @param WC_Order|false $order
+     * @return WC_Order|null
+     */
+    private function waiting_cost_holder( $order ) {
+        if ( ! $order ) {
+            return null;
+        }
+        if ( FST_Waiting_Cost::get( $order ) ) {
+            return $order;
+        }
+        $wrapper_id = absint( $order->get_meta( '_fishotel_fulfilled_by_order' ) );
+        if ( $wrapper_id && $wrapper_id !== (int) $order->get_id() ) {
+            $wrapper = wc_get_order( $wrapper_id );
+            if ( $wrapper && FST_Waiting_Cost::get( $wrapper ) ) {
+                return $wrapper;
+            }
+        }
+        return null;
     }
 
     /**
@@ -1076,6 +1214,8 @@ class FST_Order {
      *     @type array      $default_materials { boxes: [ { name, dims, materials } ], custom: materials } —
      *                                     what each standard box (and a custom one) would start with
      *                                     for this order, so a form can prefill.
+     *     @type array|null $waiting_cost  Since 1.10.2: the shipping cost waiting on this order for a
+     *                                     tracking number (FST_Waiting_Cost::describe()), or null.
      * }
      */
     public function describe_order_shipments( $order_id ) {
@@ -1147,6 +1287,7 @@ class FST_Order {
             'weather_action'    => $weather_action,
             'fish_count'        => $fish_count,
             'default_materials' => FST_Supplies::get_default_materials( $fish_count, $weather_action ),
+            'waiting_cost'      => FST_Waiting_Cost::describe( $order ),
         );
     }
 
@@ -1551,6 +1692,10 @@ class FST_Order {
      *                           leaves the box's materials alone, null / '' removes them,
      *                           and inside it `lines`, `foam_cost` and `paper_cost` are each
      *                           left as recorded when absent. Nothing is defaulted here.
+     *                           Since 1.10.2 also `use_waiting_cost` (true / "1"): the box takes
+     *                           the shipping cost waiting on the shipment's order — or, when
+     *                           none waits there, on the combined order it went out with — and
+     *                           the order no longer has it. Not with `label_cost` (fst_two_costs).
      * @return array|WP_Error {
      *     @type string      $message
      *     @type int         $shipment_id
@@ -1564,8 +1709,13 @@ class FST_Order {
      *     @type array|null  $materials       FST_Supplies record; null = none recorded.
      *     @type string|null $materials_total "4.21"
      *     @type string|null $total_cost      Label + materials; null while the label cost is not recorded.
+     *     @type bool        $waiting_cost_used Whether the waiting cost went on this box.
+     *     @type array|null  $waiting_cost    What waits now (FST_Waiting_Cost::describe()) on the order
+     *                                        the cost came from, else on the shipment's order (or its
+     *                                        combined order); null when nothing waits.
      * }
-     * Error codes: fst_shipment_not_found, fst_letter_not_box, fst_no_cost_fields,
+     * Error codes: fst_shipment_not_found, fst_letter_not_box, fst_two_costs, fst_box_has_cost,
+     * fst_no_waiting_cost, fst_no_cost_fields,
      * fst_invalid_label_cost, fst_invalid_box_weight, fst_invalid_box_dims,
      * fst_invalid_materials, fst_unknown_supply, fst_cost_save_failed.
      */
@@ -1578,10 +1728,32 @@ class FST_Order {
             return new WP_Error( 'fst_letter_not_box', 'This is a USPS letter, not a box: it has no label cost or packing materials.' );
         }
 
+        $use_waiting = isset( $args['use_waiting_cost'] ) && FST_Waiting_Cost::is_truthy( $args['use_waiting_cost'] );
+        if ( $use_waiting && array_key_exists( 'label_cost', $args ) ) {
+            return new WP_Error( 'fst_two_costs', 'Type a cost or use the waiting one, not both.' );
+        }
+
         $fields = FST_Label_Cost::normalize_fields( $args, true );
         if ( is_wp_error( $fields ) ) {
             return $fields;
         }
+
+        $shipment_order = wc_get_order( $shipment->order_id );
+        $holder         = null;
+        $waiting        = null;
+        if ( $use_waiting ) {
+            $current = FST_Shipment::get_box_cost( $shipment->tracking_number );
+            if ( $current && null !== $current['label_cost'] ) {
+                return new WP_Error( 'fst_box_has_cost', 'This box already has a label cost. Change it there, or remove it first.' );
+            }
+            $holder = $this->waiting_cost_holder( $shipment_order );
+            if ( ! $holder ) {
+                return new WP_Error( 'fst_no_waiting_cost', 'No shipping cost is waiting on this order.' );
+            }
+            $waiting = FST_Waiting_Cost::get( $holder );
+            $fields  = self::with_waiting_cost( $fields, $waiting );
+        }
+
         $has_materials = array_key_exists( 'materials', $args );
         if ( empty( $fields ) && ! $has_materials ) {
             return new WP_Error( 'fst_no_cost_fields', 'Nothing to save: send label_cost, box_weight, box_dims, label_source or materials.' );
@@ -1613,6 +1785,11 @@ class FST_Order {
             }
         }
 
+        if ( $waiting ) {
+            $this->move_waiting_cost( $holder, $waiting, $shipment->tracking_number );
+        }
+        $waits_on = $holder ? $holder : $this->waiting_cost_holder( $shipment_order );
+
         $box = FST_Shipment::with_materials( FST_Shipment::get_box_cost( $shipment->tracking_number ) );
 
         return array(
@@ -1625,9 +1802,11 @@ class FST_Order {
             'label_source'    => $box['label_source'],
             'shared_box'      => $box['shared_box'],
             'order_ids'       => $box['order_ids'],
-            'materials'       => $box['materials'],
-            'materials_total' => $box['materials_total'],
-            'total_cost'      => $box['total_cost'],
+            'materials'         => $box['materials'],
+            'materials_total'   => $box['materials_total'],
+            'total_cost'        => $box['total_cost'],
+            'waiting_cost_used' => (bool) $waiting,
+            'waiting_cost'      => $waits_on ? FST_Waiting_Cost::describe( $waits_on ) : null,
         );
     }
 
@@ -1656,7 +1835,8 @@ class FST_Order {
      * @return array|WP_Error message, order_id and the FST_Ship_Mode::describe() keys: mode,
      *                        with_order_id, with_order_number, date, materials, materials_total.
      * Error codes: fst_order_not_found, fst_invalid_ship_mode,
-     * fst_order_has_shipments, fst_invalid_materials, fst_unknown_supply.
+     * fst_order_has_shipments, fst_cost_waiting (local / with_order while a
+     * shipping cost waits, FST_Waiting_Cost), fst_invalid_materials, fst_unknown_supply.
      */
     public function set_ship_mode( $order_id, array $args ) {
         $order_id = absint( $order_id );
@@ -1685,6 +1865,11 @@ class FST_Order {
             ) );
             if ( is_wp_error( $allowed ) ) {
                 return $allowed;
+            }
+
+            // A cost waiting for this order's tracking number needs a box.
+            if ( FST_Waiting_Cost::get( $order ) ) {
+                return new WP_Error( 'fst_cost_waiting', 'A shipping cost is waiting for a tracking number on this order. Remove it first.' );
             }
         }
 
@@ -1777,6 +1962,121 @@ class FST_Order {
     }
 
     /**
+     * Save, change or remove the shipping cost that waits on an order for
+     * its tracking number (FST_Waiting_Cost) — the service behind the
+     * fst_set_waiting_cost AJAX action and POST /fst/v1/order/{id}/waiting-cost.
+     *
+     * Order meta only, with a private note on a new, changed or removed
+     * cost: no shipment row, no carrier, no e-mail, no status change. An
+     * order that already has boxes may get one (the rest that follows on
+     * backorder). After a successful save or removal the action
+     * `fst_waiting_cost_saved` runs with ( $order_id, $now, $before ) —
+     * describe() arrays or null. It runs on every successful save (an
+     * unchanged one too), never when nothing waited and nothing was set.
+     *
+     * @param int   $order_id
+     * @param array $args label_cost (required: an amount; '' / null removes it), label_source (optional).
+     * @return array|WP_Error message, order_id, waiting_cost (describe() or null).
+     * Error codes: fst_order_not_found (404), fst_invalid_label_cost (400),
+     * fst_order_has_ship_mode (409: a local pickup / went in another order's box).
+     */
+    public function set_waiting_cost( $order_id, array $args ) {
+        $order_id = absint( $order_id );
+        $order    = $order_id ? wc_get_order( $order_id ) : false;
+        if ( ! $order instanceof WC_Order ) {
+            return new WP_Error( 'fst_order_not_found', 'Order not found.' );
+        }
+
+        $normalized = FST_Waiting_Cost::normalize_args( $args );
+        if ( is_wp_error( $normalized ) ) {
+            return $normalized;
+        }
+
+        $before = FST_Waiting_Cost::get( $order );
+
+        if ( null === $normalized['label_cost'] ) {
+            if ( ! $before ) {
+                return array(
+                    'message'      => 'No shipping cost was waiting.',
+                    'order_id'     => $order_id,
+                    'waiting_cost' => null,
+                );
+            }
+            FST_Waiting_Cost::clear( $order );
+            $order->add_order_note( sprintf( 'ShipTracker: the shipping cost %s waiting for a tracking number was removed.', FST_Waiting_Cost::note_text( $before ) ), false );
+            do_action( 'fst_waiting_cost_saved', $order_id, null, $before );
+
+            return array(
+                'message'      => 'Waiting shipping cost removed.',
+                'order_id'     => $order_id,
+                'waiting_cost' => null,
+            );
+        }
+
+        $mode = FST_Ship_Mode::get( $order );
+        if ( 'local' === $mode['mode'] ) {
+            return new WP_Error( 'fst_order_has_ship_mode', 'This order is marked as a local pickup, so it has no box of its own to put a shipping cost on. Change "How it went out" first.' );
+        }
+        if ( 'with_order' === $mode['mode'] ) {
+            return new WP_Error( 'fst_order_has_ship_mode', sprintf( 'This order is marked as gone in the box of order #%d, so it has no box of its own to put a shipping cost on. Change "How it went out" first.', $mode['with_order_id'] ) );
+        }
+
+        if ( FST_Waiting_Cost::write( $order, $normalized['label_cost'], $normalized['label_source'] ) ) {
+            $now = FST_Waiting_Cost::get( $order );
+            $order->add_order_note(
+                $before
+                    ? sprintf( 'ShipTracker: the shipping cost waiting for a tracking number changed from %s to %s.', FST_Waiting_Cost::note_text( $before ), FST_Waiting_Cost::note_text( $now ) )
+                    : sprintf( 'ShipTracker: shipping cost %s saved. It waits for a tracking number.', FST_Waiting_Cost::note_text( $now ) ),
+                false
+            );
+        }
+        $now = FST_Waiting_Cost::get( $order );
+        do_action( 'fst_waiting_cost_saved', $order_id, $now, $before );
+
+        return array(
+            'message'      => 'Shipping cost saved. It waits for a tracking number.',
+            'order_id'     => $order_id,
+            'waiting_cost' => $now,
+        );
+    }
+
+    /**
+     * AJAX: save, change or remove the shipping cost waiting on an order.
+     *
+     * POST: nonce (fst_nonce), order_id, label_cost (an amount; empty
+     * removes it), optional label_source. Same payload convention as
+     * ajax_set_ship_mode(): string error message / success data with
+     * `message`, `order_id`, `waiting_cost`.
+     */
+    public function ajax_set_waiting_cost() {
+        check_ajax_referer( 'fst_nonce', 'nonce' );
+
+        if ( ! current_user_can( 'manage_woocommerce' ) ) {
+            wp_send_json_error( 'Permission denied.' );
+        }
+
+        $order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+        if ( ! $order_id ) {
+            wp_send_json_error( 'Order ID required.' );
+        }
+
+        $args = array();
+        foreach ( array( 'label_cost', 'label_source' ) as $field ) {
+            if ( isset( $_POST[ $field ] ) && is_scalar( $_POST[ $field ] ) ) {
+                $args[ $field ] = wp_unslash( $_POST[ $field ] ); // phpcs:ignore WordPress.Security -- read by FST_Waiting_Cost::normalize_args().
+            }
+        }
+
+        $result = $this->set_waiting_cost( $order_id, $args );
+
+        if ( is_wp_error( $result ) ) {
+            wp_send_json_error( $result->get_error_message() );
+        }
+
+        wp_send_json_success( $result );
+    }
+
+    /**
      * AJAX: record or change what a box cost to ship.
      *
      * POST: nonce (fst_nonce), shipment_id, and any of label_cost,
@@ -1805,6 +2105,9 @@ class FST_Order {
         }
         if ( isset( $_POST['materials'] ) ) {
             $args['materials'] = wp_unslash( $_POST['materials'] ); // phpcs:ignore WordPress.Security -- validated by FST_Supplies::normalize_materials().
+        }
+        if ( isset( $_POST['use_waiting_cost'] ) && is_scalar( $_POST['use_waiting_cost'] ) ) {
+            $args['use_waiting_cost'] = sanitize_text_field( wp_unslash( $_POST['use_waiting_cost'] ) );
         }
 
         $result = $this->set_label_cost( $shipment_id, $args );
@@ -1927,6 +2230,7 @@ class FST_Order {
 
         $target_order_ids = $this->resolve_target_order_ids( $order_id );
         $created_ids      = array();
+        $created_rows     = array();
 
         foreach ( $target_order_ids as $target_id ) {
             // Avoid duplicates on the same order — duplicates ACROSS source
@@ -1949,7 +2253,8 @@ class FST_Order {
                 'line_item_ids'   => ! empty( $all_item_ids ) ? wp_json_encode( $all_item_ids ) : null,
             ) );
             if ( $created_id ) {
-                $created_ids[] = $created_id;
+                $created_ids[]  = $created_id;
+                $created_rows[] = self::added_row( $target_id, $created_id, $tracking_number, $all_item_ids );
 
                 // A label of its own ends "local pickup" / "went in another
                 // order's box" here too, as in add_tracking().
@@ -1984,8 +2289,20 @@ class FST_Order {
                     $cost_fields[ $field ] = $parsed[ $field ];
                 }
             }
+            // The form's "Use the waiting cost" tick box. A cost typed as
+            // well wins here (this path cannot ask), and the cost keeps waiting.
+            $use_waiting    = isset( $_POST['fst_use_waiting_cost'] ) && FST_Waiting_Cost::is_truthy( sanitize_text_field( wp_unslash( $_POST['fst_use_waiting_cost'] ) ) );
+            $waiting_holder = $use_waiting && ! isset( $cost_fields['label_cost'] ) ? wc_get_order( $order_id ) : false;
+            $waiting        = $waiting_holder ? $this->waiting_cost_for_box( $waiting_holder, $tracking_number ) : null;
+            if ( $waiting ) {
+                $cost_fields = self::with_waiting_cost( $cost_fields, $waiting );
+            }
+
             if ( ! empty( $cost_fields ) ) {
                 FST_Shipment::set_box_cost( $tracking_number, $cost_fields, $created_ids[0] );
+            }
+            if ( $waiting ) {
+                $this->move_waiting_cost( $waiting_holder, $waiting, $tracking_number );
             }
 
             // A standard box records its usual materials, as the AJAX path does.
@@ -1999,6 +2316,24 @@ class FST_Order {
                 }
                 $this->record_default_materials( $tracking_number, '', $cost_fields['box_dims'], $fish_count, wc_get_order( $order_id ) );
             }
+
+            do_action(
+                'fst_tracking_added',
+                $created_rows,
+                array(
+                    'message'           => 'Tracking added with the order form.',
+                    'shipment_ids'      => $created_ids,
+                    'waiting_cost_used' => (bool) $waiting,
+                    'waiting_cost'      => FST_Waiting_Cost::describe( $order_id ),
+                ),
+                array(
+                    'order_id'         => (int) $order_id,
+                    'tracking_number'  => $tracking_number,
+                    'carrier'          => $carrier,
+                    'use_waiting_cost' => $use_waiting,
+                    'source'           => 'order_form',
+                )
+            );
         }
     }
 

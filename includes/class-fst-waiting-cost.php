@@ -1,0 +1,252 @@
+<?php
+/**
+ * A shipping cost that waits for its tracking number.
+ *
+ * Some boxes are packed and shipped by a supplier: the shop learns what the
+ * shipping costs when it places the order there, and gets the tracking
+ * number days later (or two, when part of the order follows on backorder).
+ * The cost is kept on the ORDER until a box takes it: adding tracking with
+ * `use_waiting_cost` (FST_Order::add_tracking()) or "use the waiting cost"
+ * on a box with no cost yet (FST_Order::set_label_cost()) moves it onto the
+ * box, where it is an ordinary label cost; the order then has nothing
+ * waiting and a second box can get a cost of its own.
+ *
+ * Only an amount and where it was bought: no size, weight or materials (the
+ * supplier packs the box). Stored as order meta through WooCommerce's order
+ * API, like FST_Ship_Mode, so it works with and without HPOS. A cost that
+ * only waits is in no report total; the Analytics page lists it apart.
+ *
+ * @package FisHotel_ShipTracker
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+class FST_Waiting_Cost {
+
+    /** Order meta: the amount ("12.50"), the source ('' = none), when and by whom. */
+    const META_COST   = '_fst_waiting_cost';
+    const META_SOURCE = '_fst_waiting_cost_source';
+    const META_DATE   = '_fst_waiting_cost_date';
+    const META_BY     = '_fst_waiting_cost_by';
+
+    /** Orders listed by name on the Analytics page; the rest are counted. */
+    const REPORT_LIST_MAX = 20;
+
+    /**
+     * Read the arguments of a change — pure apart from the saved label
+     * sources (passed in, or read).
+     *
+     * @param array      $args    label_cost (required key: an amount of 0 or more in any spelling
+     *                            a box's cost accepts; '' / null = remove), label_source (optional).
+     * @param array|null $sources FST_Settings::get_label_sources() shape; null reads the saved list.
+     * @return array|WP_Error label_cost ("12.50" or null = remove), label_source (string or null),
+     *                        or `fst_invalid_label_cost`.
+     */
+    public static function normalize_args( array $args, $sources = null ) {
+        if ( ! array_key_exists( 'label_cost', $args ) ) {
+            return new WP_Error( 'fst_invalid_label_cost', 'Send label_cost: an amount of 0 or more, or empty to remove the waiting cost.' );
+        }
+
+        $cost = FST_Label_Cost::parse_money( $args['label_cost'] );
+        if ( is_wp_error( $cost ) ) {
+            return $cost;
+        }
+
+        return array(
+            'label_cost'   => $cost,
+            'label_source' => array_key_exists( 'label_source', $args ) ? FST_Label_Cost::parse_source( $args['label_source'], $sources ) : null,
+        );
+    }
+
+    /**
+     * Whether a flag such as use_waiting_cost says yes: true, 1, "1",
+     * "true", "yes" or "on" (any case, spaces ignored).
+     *
+     * @param mixed $value
+     * @return bool
+     */
+    public static function is_truthy( $value ) {
+        if ( true === $value || 1 === $value ) {
+            return true;
+        }
+        if ( ! is_string( $value ) ) {
+            return false;
+        }
+        return in_array( strtolower( trim( $value ) ), array( '1', 'true', 'yes', 'on' ), true );
+    }
+
+    /**
+     * What waits on an order.
+     *
+     * @param WC_Order|int $order
+     * @return array|null label_cost ("12.50"), label_source (string or null), date
+     *                    ("2026-12-16 10:15:00" or null), by (user id) — or null when
+     *                    nothing waits (a stored value that is not an amount counts as nothing).
+     */
+    public static function get( $order ) {
+        if ( ! is_object( $order ) ) {
+            $order = wc_get_order( absint( $order ) );
+        }
+        if ( ! is_object( $order ) || ! method_exists( $order, 'get_meta' ) ) {
+            return null;
+        }
+
+        $raw = $order->get_meta( self::META_COST );
+        if ( ! is_scalar( $raw ) || '' === trim( (string) $raw ) ) {
+            return null;
+        }
+        $cost = FST_Label_Cost::parse_money( (string) $raw );
+        if ( null === $cost || is_wp_error( $cost ) ) {
+            return null;
+        }
+
+        $source = (string) $order->get_meta( self::META_SOURCE );
+        $date   = (string) $order->get_meta( self::META_DATE );
+
+        return array(
+            'label_cost'   => $cost,
+            'label_source' => '' !== $source ? $source : null,
+            'date'         => '' !== $date ? $date : null,
+            'by'           => absint( $order->get_meta( self::META_BY ) ),
+        );
+    }
+
+    /**
+     * Public contract: what the theme's Shipments box reads, and the
+     * `waiting_cost` of GET /fst/v1/order/{id}/shipments and of the
+     * service results. Same keys as get().
+     *
+     * @param WC_Order|int $order
+     * @return array|null
+     */
+    public static function describe( $order ) {
+        return self::get( $order );
+    }
+
+    /**
+     * Store a waiting cost on an order. An unchanged amount and source keep
+     * the day they were saved and who saved them.
+     *
+     * @param WC_Order    $order
+     * @param string      $cost   Normalised amount.
+     * @param string|null $source Normalised source.
+     * @return bool Whether anything changed.
+     */
+    public static function write( $order, $cost, $source ) {
+        $before = self::get( $order );
+        if ( $before && $before['label_cost'] === $cost && $before['label_source'] === $source ) {
+            return false;
+        }
+
+        $order->update_meta_data( self::META_COST, $cost );
+        $order->update_meta_data( self::META_SOURCE, null === $source ? '' : $source );
+        $order->update_meta_data( self::META_DATE, current_time( 'mysql' ) );
+        $order->update_meta_data( self::META_BY, function_exists( 'get_current_user_id' ) ? get_current_user_id() : 0 );
+        $order->save();
+
+        return true;
+    }
+
+    /**
+     * Remove whatever waits on an order.
+     *
+     * @param WC_Order $order
+     */
+    public static function clear( $order ) {
+        foreach ( array( self::META_COST, self::META_SOURCE, self::META_DATE, self::META_BY ) as $key ) {
+            $order->delete_meta_data( $key );
+        }
+        $order->save();
+    }
+
+    /**
+     * "$12.50 (EverythingAquatic)" for an order note.
+     *
+     * @param array $waiting get() result.
+     * @return string
+     */
+    public static function note_text( array $waiting ) {
+        return '$' . $waiting['label_cost'] . ( null !== $waiting['label_source'] ? ' (' . $waiting['label_source'] . ')' : '' );
+    }
+
+    /**
+     * A stored date ("2026-12-16 10:15:00") as the shop reads dates:
+     * "12-16-26". Digits are moved as text.
+     *
+     * @param string|null $date
+     * @return string '' when there is none.
+     */
+    public static function show_date( $date ) {
+        $date = (string) $date;
+        if ( ! preg_match( '/^(\d{2})(\d{2})-(\d{2})-(\d{2})/', $date, $m ) ) {
+            return '';
+        }
+        return $m[3] . '-' . $m[4] . '-' . $m[2];
+    }
+
+    /**
+     * Every order with a waiting cost, for the Analytics page. Found by meta
+     * through wc_get_orders() (either order store), each one read again.
+     *
+     * @return array[] [ { order_id, number, url, label_cost, label_source, date } ]
+     */
+    public static function get_waiting_orders() {
+        $order_ids = wc_get_orders( array(
+            'meta_key'     => self::META_COST,
+            'meta_compare' => 'EXISTS',
+            'limit'        => -1,
+            'return'       => 'ids',
+            'status'       => 'any',
+        ) );
+
+        $entries = array();
+        foreach ( (array) $order_ids as $order_id ) {
+            $order   = wc_get_order( $order_id );
+            $waiting = $order ? self::get( $order ) : null;
+            if ( ! $waiting ) {
+                continue;
+            }
+            $entries[] = array(
+                'order_id'     => (int) $order->get_id(),
+                'number'       => (string) $order->get_order_number(),
+                'url'          => $order->get_edit_order_url(),
+                'label_cost'   => $waiting['label_cost'],
+                'label_source' => $waiting['label_source'],
+                'date'         => $waiting['date'],
+            );
+        }
+
+        return $entries;
+    }
+
+    /**
+     * The Analytics block — pure: how many orders, the total, and the
+     * oldest first (the first REPORT_LIST_MAX listed, the rest counted).
+     *
+     * @param array $entries get_waiting_orders() rows.
+     * @return array orders, total ("17.85"), list (rows, oldest first), more (not listed).
+     */
+    public static function build_report( array $entries ) {
+        usort( $entries, array( __CLASS__, 'compare_entries' ) );
+
+        $cents = 0;
+        foreach ( $entries as $entry ) {
+            $cents += FST_Label_Cost::to_cents( $entry['label_cost'] );
+        }
+
+        return array(
+            'orders' => count( $entries ),
+            'total'  => FST_Label_Cost::from_cents( $cents ),
+            'list'   => array_slice( $entries, 0, self::REPORT_LIST_MAX ),
+            'more'   => max( 0, count( $entries ) - self::REPORT_LIST_MAX ),
+        );
+    }
+
+    /**
+     * usort callback: oldest first, then by order id.
+     */
+    private static function compare_entries( $a, $b ) {
+        $by_date = strcmp( (string) $a['date'], (string) $b['date'] );
+        return 0 !== $by_date ? $by_date : $a['order_id'] - $b['order_id'];
+    }
+}
