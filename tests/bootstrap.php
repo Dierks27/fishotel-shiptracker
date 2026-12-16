@@ -317,6 +317,14 @@ class WC_Order {
         return $list;
     }
 
+    /** @var int How often the meta was read again from the store (read_meta_data( true )). */
+    public $meta_reads = 0;
+
+    /** WC_Data::read_meta_data(): this double's meta is the store, so only counted. */
+    public function read_meta_data( $force_read = false ) {
+        $this->meta_reads++;
+    }
+
     /** The order store double (used with HPOS on). */
     public function get_data_store() {
         return new FST_Test_Order_Store();

@@ -193,6 +193,12 @@ class FST_Waiting_Cost {
             }
         }
         if ( ! $won ) {
+            // Another request has it. Read the order's meta again from the
+            // database: this request's copy (and WooCommerce's cache of it)
+            // still shows the cost, and the answer must not say it waits.
+            if ( method_exists( $order, 'read_meta_data' ) ) {
+                $order->read_meta_data( true );
+            }
             return null;
         }
 

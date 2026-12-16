@@ -123,6 +123,7 @@ foreach ( array( false, true ) as $hpos ) {
         fst_assert_same( 1, fst_test_note_count( $GLOBALS['fst_test_orders'][ $order_id ], $moved( $winner[1] ) ), "{$point}: one note names the box that took it" );
         fst_assert_same( 0, fst_test_note_count( $GLOBALS['fst_test_orders'][ $order_id ], $moved( $loser[1] ) ), "{$point}: none names the other" );
         fst_assert_same( $hpos ? 'hpos' : 'cpt', $fst_test_row_deletes ? $fst_test_row_deletes[0][0] : '', "{$point}: claimed through the active store" );
+        fst_assert_same( true, $GLOBALS['fst_test_orders'][ $order_id ]->meta_reads > 0 || 'claim' !== $point, "{$point}: the request that lost read the order's meta again" );
     }
 
     // The second request wins when it comes in before the first claims.
