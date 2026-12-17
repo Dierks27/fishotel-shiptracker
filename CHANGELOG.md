@@ -13,10 +13,11 @@ A shipping cost that waits for its tracking number. For boxes a supplier packs a
 - The plugin's own Shipment Tracking box: a row to save, change or remove the waiting cost, and "Use the waiting cost" on the add form.
 - **One waiting cost, one box.** The cost is claimed before it goes on a box (the delete of its meta row in the active order store; only one request's delete removes it), so two tabs or a double click can never put it on two boxes; the second add goes through without it and says so. A box that cannot be written gets nothing and the cost waits again as it was. The box gets what the store held when the cost was claimed (a change made a moment before is not lost), and a change saved in the same moment a box takes the cost waits as a new cost.
 - The add's message says what happened to the waiting cost: "The waiting shipping cost $12.50 is now on this box." / "No shipping cost was waiting any more: this box has no cost yet."
-- **Removing the box that took it** (a mistyped tracking number) brings its cost — the edited amount, if it was changed by hand — back to wait on the order, with a note and `fst_waiting_cost_saved`; when another cost already waits, it goes with the box and the note says so. On a box shared by several orders it comes back when the box's last row goes, whichever order's row went first. The remove action's answer (`fst_remove_tracking`) is now an array with `message`, `waiting_cost_back`, `waiting_cost_order_id`, `waiting_cost`.
+- **Removing the box that took it** (a mistyped tracking number) brings its cost — the edited amount, if it was changed by hand — back to wait on the order, with a note and `fst_waiting_cost_saved`; when another cost already waits, it goes with the box and the note says so. On a box shared by several orders it comes back when the box's last row goes, whichever order's row went first.
+- The answer of `fst_remove_tracking` is now an object with `message`, `waiting_cost_back`, `waiting_cost_order_id`, `waiting_cost`, `shipment_id` and `tracking_number`, no longer the string "Tracking removed.": a caller that showed the string reads `message`.
 - `waiting_from_order_id` on `fst_set_label_cost` / `POST /shipment/{id}/cost`: the order whose waiting cost the screen showed (its own order or its combined order, else `fst_invalid_waiting_order`).
 - The Shipment Tracking box: Save with no amount says "Type the amount, or use Remove." instead of removing the cost.
-- Tests: `tests/waiting-cost-test.php`, `tests/waiting-cost-claim-test.php`, `tests/waiting-cost-remove-test.php`.
+- Tests: `tests/waiting-cost-test.php`, `tests/waiting-cost-claim-test.php`, `tests/waiting-cost-remove-test.php`, `tests/waiting-cost-input-test.php`.
 
 ## [1.10.1]
 
