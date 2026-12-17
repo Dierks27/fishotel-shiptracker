@@ -537,7 +537,7 @@ fst_assert_same( '7.00', $response->get_data()['waiting_cost']['label_cost'], 't
 $response = $rest->set_shipment_cost( new FST_Test_Request( array( 'id' => (string) $no_cost['shipment_id'] ), array( 'use_waiting_cost' => true ) ) );
 fst_assert_same( array( 400, 'fst_no_waiting_cost' ), array( $response->get_status(), $response->get_data()['code'] ), 'POST /shipment/{id}/cost takes use_waiting_cost' );
 
-foreach ( array( 'fst_order_has_ship_mode' => 409, 'fst_cost_waiting' => 409, 'fst_box_has_cost' => 409, 'fst_two_costs' => 400, 'fst_no_waiting_cost' => 400, 'fst_invalid_label_cost' => 400, 'fst_order_not_found' => 404 ) as $code => $status ) {
+foreach ( array( 'fst_order_has_ship_mode' => 409, 'fst_cost_waiting' => 409, 'fst_box_has_cost' => 409, 'fst_order_busy' => 409, 'fst_two_costs' => 400, 'fst_no_waiting_cost' => 400, 'fst_invalid_label_cost' => 400, 'fst_order_not_found' => 404 ) as $code => $status ) {
     fst_assert_same( $status, fst_test_rest_status( $code ), $code . ' is HTTP ' . $status );
 }
 

@@ -91,7 +91,7 @@ if ( ! function_exists( 'do_action' ) ) {
         global $fst_test_actions, $fst_test_action_callbacks;
         $fst_test_actions[] = array( $hook, $args );
         if ( isset( $fst_test_action_callbacks[ $hook ] ) ) {
-            call_user_func_array( $fst_test_action_callbacks[ $hook ], $args );
+            fst_test_call_hook( $fst_test_action_callbacks[ $hook ], $args );
         }
     }
 }
@@ -162,13 +162,16 @@ function wc_get_order( $order_id ) {
  * @return mixed What $call returned.
  */
 function fst_test_as_request( callable $call ) {
-    global $fst_test_request_cache;
+    global $fst_test_request_cache, $fst_test_session, $fst_test_last_session;
     $outer                  = $fst_test_request_cache;
+    $outer_session          = $fst_test_session;
     $fst_test_request_cache = array();
+    $fst_test_session       = 'request' . ( ++$fst_test_last_session );
     try {
         return $call();
     } finally {
         $fst_test_request_cache = $outer;
+        $fst_test_session       = $outer_session;
     }
 }
 
@@ -297,6 +300,9 @@ class WC_Order {
     /** @var int How often save() ran. */
     public $saves = 0;
 
+    /** @var string[] Keys a copy's save() added a row for while a row of that key was stored (a second row in a real store). */
+    public $second_rows = array();
+
     /** @var array item id => item meta (e.g. the Sticker giveaway's `_fh_sticker`). */
     public $item_meta = array();
 
@@ -368,6 +374,10 @@ class WC_Order {
      * written, as WooCommerce's UPDATE of a missing meta id), the rows.
      */
     public function fst_test_add_row( $key, $value ) {
+        if ( array_key_exists( $key, $this->meta ) ) {
+            // A real store would now hold two rows of this key.
+            $this->second_rows[] = $key;
+        }
         $this->meta[ $key ]     = $value;
         $this->meta_ids[ $key ] = self::$next_meta_id++;
         return $this->meta_ids[ $key ];
@@ -544,7 +554,7 @@ function fst_test_run_before_row_delete() {
     if ( $fst_test_before_row_delete ) {
         $callback                   = $fst_test_before_row_delete;
         $fst_test_before_row_delete = null;
-        call_user_func( $callback );
+        fst_test_call_hook( $callback );
     }
 }
 
@@ -582,7 +592,7 @@ function fst_test_run_once( $name ) {
     if ( ! empty( $GLOBALS[ $name ] ) ) {
         $callback         = $GLOBALS[ $name ];
         $GLOBALS[ $name ] = null;
-        call_user_func( $callback );
+        fst_test_call_hook( $callback );
     }
 }
 
@@ -647,7 +657,7 @@ class FST_Test_Order_Store {
         if ( $fst_test_before_meta_read ) {
             $callback                  = $fst_test_before_meta_read;
             $fst_test_before_meta_read = null;
-            call_user_func( $callback );
+            fst_test_call_hook( $callback );
         }
         $stored                = $order instanceof FST_Test_Order_Copy ? $order->store : $order;
         $fst_test_meta_reads[] = $stored->get_id();
@@ -724,7 +734,7 @@ class FST_Test_Order_Copy extends WC_Order {
         if ( $fst_test_on_get_meta_data ) {
             $callback                  = $fst_test_on_get_meta_data;
             $fst_test_on_get_meta_data = null;
-            call_user_func( $callback );
+            fst_test_call_hook( $callback );
         }
         $list = array();
         foreach ( $this->rows as $row ) {
@@ -776,7 +786,7 @@ class FST_Test_Order_Copy extends WC_Order {
         if ( $fst_test_before_meta_save ) {
             $callback                  = $fst_test_before_meta_save;
             $fst_test_before_meta_save = null;
-            call_user_func( $callback );
+            fst_test_call_hook( $callback );
         }
         foreach ( $this->rows as $i => $row ) {
             if ( 'deleted' === $row['state'] ) {
@@ -850,6 +860,154 @@ class FST_Test_Order_Copy extends WC_Order {
 }
 
 require_once __DIR__ . '/order-util-stub.php';
+
+// ---------------------------------------------------------------------------
+// MySQL's named locks (GET_LOCK / RELEASE_LOCK), per database session.
+// ---------------------------------------------------------------------------
+
+/**
+ * @var string The database session of the code running now: each request
+ * run with fst_test_as_request() is one, a Fiber is one, the rest of a
+ * test is 'main'.
+ */
+$fst_test_session      = 'main';
+$fst_test_last_session = 0;
+
+/**
+ * @var string How GET_LOCK answers: 'serialize' (a lock another session
+ * holds is waited for: a Fiber is suspended until it is free; code that is
+ * not in a Fiber — a request run from a hook of another one — is run again
+ * once the holder lets the lock go), 'busy' (the wait ran out: 0) or
+ * 'none' (the database gives no named locks: NULL and an error).
+ */
+$fst_test_lock_mode = 'serialize';
+
+/** @var array lock name => array( session, how often taken ). */
+$fst_test_locks = array();
+
+/** @var array Every GET_LOCK / RELEASE_LOCK: array( 'get' | 'release', name, session, answer ). */
+$fst_test_lock_log = array();
+
+/** @var int The most named locks one session held at once. */
+$fst_test_lock_most_held = 0;
+
+/** @var array lock name => callables to run once that lock is free (requests that waited). */
+$fst_test_lock_waiting = array();
+
+/** Thrown by GET_LOCK outside a Fiber when another session holds the lock. */
+class FST_Test_Lock_Wait extends Exception {
+    public $lock_name;
+}
+
+/** The session of the code running now. */
+function fst_test_session_now() {
+    if ( class_exists( 'Fiber' ) && Fiber::getCurrent() ) {
+        return 'fiber' . spl_object_id( Fiber::getCurrent() );
+    }
+    return $GLOBALS['fst_test_session'];
+}
+
+/**
+ * Run a hook's callback (another request coming in at that moment). When
+ * that request has to wait for a named lock the running request holds, it
+ * is run again as soon as the lock is free, as MySQL makes it wait.
+ */
+function fst_test_call_hook( $callback, array $args = array() ) {
+    try {
+        call_user_func_array( $callback, $args );
+    } catch ( FST_Test_Lock_Wait $wait ) {
+        $GLOBALS['fst_test_lock_waiting'][ $wait->lock_name ][] = function () use ( $callback, $args ) {
+            fst_test_call_hook( $callback, $args );
+        };
+    }
+}
+
+/** Locks held by $session now. */
+function fst_test_locks_held_by( $session ) {
+    $held = 0;
+    foreach ( $GLOBALS['fst_test_locks'] as $lock ) {
+        if ( $lock[0] === $session ) {
+            $held++;
+        }
+    }
+    return $held;
+}
+
+/** SELECT GET_LOCK( name, timeout ): '1', '0' or null. */
+function fst_test_get_lock( $name ) {
+    global $fst_test_locks, $fst_test_lock_log, $fst_test_lock_mode, $fst_test_lock_most_held, $wpdb;
+    $session = fst_test_session_now();
+    if ( 'none' === $fst_test_lock_mode ) {
+        $wpdb->last_error   = 'Named locks are not available on this server.';
+        $fst_test_lock_log[] = array( 'get', $name, $session, null );
+        return null;
+    }
+    if ( 'busy' === $fst_test_lock_mode ) {
+        $fst_test_lock_log[] = array( 'get', $name, $session, '0' );
+        return '0';
+    }
+    while ( isset( $fst_test_locks[ $name ] ) && $fst_test_locks[ $name ][0] !== $session ) {
+        if ( ! ( class_exists( 'Fiber' ) && Fiber::getCurrent() ) ) {
+            $wait            = new FST_Test_Lock_Wait( 'waits for ' . $name );
+            $wait->lock_name = $name;
+            throw $wait;
+        }
+        $GLOBALS['fst_test_fiber_waits_for'][ $session ] = $name;
+        Fiber::suspend( 'lock-wait' );
+        unset( $GLOBALS['fst_test_fiber_waits_for'][ $session ] );
+    }
+    if ( isset( $fst_test_locks[ $name ] ) ) {
+        $fst_test_locks[ $name ][1]++;
+    } else {
+        $fst_test_locks[ $name ] = array( $session, 1 );
+    }
+    $fst_test_lock_most_held = max( $fst_test_lock_most_held, fst_test_locks_held_by( $session ) );
+    $fst_test_lock_log[]     = array( 'get', $name, $session, '1' );
+    return '1';
+}
+
+/** SELECT RELEASE_LOCK( name ): '1' (it was this session's), '0' (another's) or null (nobody's). */
+function fst_test_release_lock( $name ) {
+    global $fst_test_locks, $fst_test_lock_log, $fst_test_lock_waiting;
+    $session = fst_test_session_now();
+    if ( ! isset( $fst_test_locks[ $name ] ) ) {
+        $fst_test_lock_log[] = array( 'release', $name, $session, null );
+        return null;
+    }
+    if ( $fst_test_locks[ $name ][0] !== $session ) {
+        $fst_test_lock_log[] = array( 'release', $name, $session, '0' );
+        return '0';
+    }
+    if ( --$fst_test_locks[ $name ][1] <= 0 ) {
+        unset( $fst_test_locks[ $name ] );
+    }
+    $fst_test_lock_log[] = array( 'release', $name, $session, '1' );
+    while ( ! isset( $fst_test_locks[ $name ] ) && ! empty( $fst_test_lock_waiting[ $name ] ) ) {
+        $next = array_shift( $fst_test_lock_waiting[ $name ] );
+        $next();
+    }
+    return '1';
+}
+
+/** @var array Every line written to WooCommerce's logger: array( level, message, source ). */
+$fst_test_log_lines = array();
+
+function wc_get_logger() {
+    return new class() {
+        public function log( $level, $message, $context = array() ) {
+            $GLOBALS['fst_test_log_lines'][] = array( $level, $message, isset( $context['source'] ) ? $context['source'] : '' );
+        }
+        public function warning( $message, $context = array() ) {
+            $this->log( 'warning', $message, $context );
+        }
+        public function notice( $message, $context = array() ) {
+            $this->log( 'notice', $message, $context );
+        }
+        public function info( $message, $context = array() ) {
+            $this->log( 'info', $message, $context );
+        }
+    };
+}
 
 // ---------------------------------------------------------------------------
 // In-memory $wpdb.
@@ -939,7 +1097,7 @@ class FST_Test_WPDB {
             if ( $this->before_update ) {
                 $callback            = $this->before_update;
                 $this->before_update = null;
-                call_user_func( $callback );
+                fst_test_call_hook( $callback );
             }
             if ( $this->fail_next_update ) {
                 $this->fail_next_update = false;
@@ -949,7 +1107,7 @@ class FST_Test_WPDB {
             if ( $this->after_update ) {
                 $callback           = $this->after_update;
                 $this->after_update = null;
-                call_user_func( $callback );
+                fst_test_call_hook( $callback );
             }
             return $result;
         }
@@ -983,6 +1141,21 @@ class FST_Test_WPDB {
         }
         $this->tables[ $table ] = array_values( $this->tables[ $table ] );
         return $deleted;
+    }
+
+    /** @var string The last statement's error ('' = none). */
+    public $last_error = '';
+
+    /** The two named-lock statements; any other single value throws. */
+    public function get_var( $sql ) {
+        $this->last_error = '';
+        if ( preg_match( "/^SELECT GET_LOCK\\( '([^']+)', (\\d+) \\)$/", trim( $sql ), $m ) ) {
+            return fst_test_get_lock( $m[1] );
+        }
+        if ( preg_match( "/^SELECT RELEASE_LOCK\\( '([^']+)' \\)$/", trim( $sql ), $m ) ) {
+            return fst_test_release_lock( $m[1] );
+        }
+        throw new RuntimeException( 'FST_Test_WPDB::get_var() does not understand: ' . $sql );
     }
 
     public function get_row( $sql ) {
