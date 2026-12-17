@@ -130,47 +130,107 @@ class FST_Waiting_Cost {
         return self::get( $order );
     }
 
+    /** write() outcomes: stored and waiting; a box took what this change wrote over, so it was stored as a new waiting cost; a box took this very amount, so nothing waits. */
+    const WRITTEN       = 'written';
+    const WRITTEN_AGAIN = 'written_again';
+    const ON_BOX        = 'on_box';
+
     /**
      * Store a waiting cost on an order. An unchanged amount and source keep
      * the day they were saved and who saved them.
      *
-     * A change writes over the stored rows by their meta ids. When the
-     * cost row is no longer stored afterwards (a box took the cost in the
-     * same moment: its claim deleted the row this write was updating, and
-     * WooCommerce's update of a missing row writes nothing), the cost is
-     * written again as a NEW waiting cost and $taken says so.
+     * One waiting cost is on a box or waiting, never both, and a saved
+     * change is never silently dropped. So a change of a stored cost is
+     * decided by whether its update of the cost row landed (the row was
+     * there when it was written — update_cost_row()), never by the row
+     * being gone afterwards:
+     * - it landed: never written again. When the row is gone afterwards a
+     *   box took the new amount in the same moment ($outcome ON_BOX).
+     * - it did not land (a box had already taken the old amount): the
+     *   change is written as a NEW waiting cost ($outcome WRITTEN_AGAIN).
+     * An unchanged re-save writes nothing; when its row is gone a box took
+     * exactly this cost ($outcome ON_BOX, false returned).
      *
      * @param WC_Order    $order
-     * @param string      $cost   Normalised amount.
-     * @param string|null $source Normalised source.
-     * @param bool        $taken  Set to true when what this write would have changed had been taken by a box.
-     * @return bool Whether anything changed.
+     * @param string      $cost    Normalised amount.
+     * @param string|null $source  Normalised source.
+     * @param string      $outcome Set to WRITTEN, WRITTEN_AGAIN, ON_BOX or '' (unchanged, still waits).
+     * @return bool Whether anything was written.
      */
-    public static function write( $order, $cost, $source, &$taken = null ) {
-        $taken  = false;
-        $before = self::get( $order );
-        $id     = $before ? self::cost_row_id( $order ) : 0;
+    public static function write( $order, $cost, $source, &$outcome = null ) {
+        $outcome = '';
+        $before  = self::get( $order );
+        $id      = $before ? self::cost_row_id( $order ) : 0;
         if ( $before && $before['label_cost'] === $cost && $before['label_source'] === $source ) {
-            if ( ! $id || self::stored_row( $order, $id ) ) {
-                return false;
+            if ( $id && ! self::stored_row( $order, $id ) ) {
+                self::reload( $order );
+                $outcome = self::ON_BOX;
             }
-            $taken = true;
-            self::write_new( $order, $cost, $source );
-            return true;
+            return false;
         }
 
-        $order->update_meta_data( self::META_COST, $cost );
+        if ( ! $id ) {
+            $order->update_meta_data( self::META_COST, $cost );
+        }
         $order->update_meta_data( self::META_SOURCE, null === $source ? '' : $source );
         $order->update_meta_data( self::META_DATE, current_time( 'mysql' ) );
         $order->update_meta_data( self::META_BY, function_exists( 'get_current_user_id' ) ? get_current_user_id() : 0 );
         $order->save();
-
-        if ( $id && ! self::stored_row( $order, $id ) ) {
-            $taken = true;
-            self::write_new( $order, $cost, $source );
+        if ( ! $id ) {
+            $outcome = self::WRITTEN;
+            return true;
         }
 
+        // The amount last: a box that takes the cost from here on takes the
+        // new source with it.
+        if ( self::update_cost_row( $order, $id, $cost ) ) {
+            $outcome = self::stored_row( $order, $id ) ? self::WRITTEN : self::ON_BOX;
+            self::reload( $order );
+            return true;
+        }
+
+        $outcome = self::WRITTEN_AGAIN;
+        self::write_new( $order, $cost, $source );
         return true;
+    }
+
+    /**
+     * Update the `_fst_waiting_cost` row by its meta id and say whether the
+     * update LANDED: the row was there when the amount was written.
+     *
+     * The answer is the active store's own: HPOS — the order data store's
+     * update_meta() (WooCommerce's UPDATE by meta id on wc_orders_meta,
+     * true only when a row changed; it also keeps the posts copy in step in
+     * compatibility mode); posts store — update_metadata_by_mid(), exactly
+     * what WooCommerce's posts order store calls for this update (and whose
+     * answer it drops), true only when a row changed. Both also say false
+     * for a row that already held this amount (only the source changes, or
+     * another request wrote the same amount), so the row is read by its
+     * meta id just before: false from the store with that row holding this
+     * amount is an update that landed; with the row gone it did not.
+     *
+     * @param WC_Order $order
+     * @param int      $meta_id
+     * @param string   $cost
+     * @return bool
+     */
+    private static function update_cost_row( $order, $meta_id, $cost ) {
+        $held = self::stored_row( $order, $meta_id );
+        if ( ! $held ) {
+            return false;
+        }
+        // The order object holds the new amount too: a save the store makes
+        // of the object itself (HPOS) then copies nothing old.
+        $order->update_meta_data( self::META_COST, $cost );
+        if ( self::hpos() ) {
+            $changed = $order->get_data_store()->update_meta( $order, (object) array( 'id' => (int) $meta_id, 'key' => self::META_COST, 'value' => $cost ) );
+        } else {
+            $changed = update_metadata_by_mid( 'post', (int) $meta_id, $cost, self::META_COST );
+        }
+        if ( $changed ) {
+            return true;
+        }
+        return isset( $held->meta_value ) && is_scalar( $held->meta_value ) && (string) $held->meta_value === (string) $cost;
     }
 
     /**
@@ -315,6 +375,18 @@ class FST_Waiting_Cost {
             $order->delete_meta_data( $key );
         }
         $order->save();
+    }
+
+    /**
+     * Remove what waits on an order, as a claim: only when this request's
+     * delete of the cost row removed it.
+     *
+     * @param WC_Order $order
+     * @return array|null What was removed (get() shape, as the store held it), or null
+     *                    (nothing waited, or a box took it in the same moment).
+     */
+    public static function remove( $order ) {
+        return self::claim( $order );
     }
 
     /**

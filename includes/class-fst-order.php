@@ -2310,9 +2310,18 @@ class FST_Order {
                     'waiting_cost' => null,
                 );
             }
-            FST_Waiting_Cost::clear( $order );
-            $order->add_order_note( sprintf( 'ShipTracker: the shipping cost %s waiting for a tracking number was removed.', FST_Waiting_Cost::note_text( $before ) ), false );
-            do_action( 'fst_waiting_cost_saved', $order_id, null, $before );
+            // Removed only by this request's delete of the cost row: a box
+            // that took the cost in the same moment keeps it, unsaid here.
+            $removed = FST_Waiting_Cost::remove( $order );
+            if ( ! $removed ) {
+                return array(
+                    'message'      => 'No shipping cost was waiting: a box took it in the same moment.',
+                    'order_id'     => $order_id,
+                    'waiting_cost' => null,
+                );
+            }
+            $order->add_order_note( sprintf( 'ShipTracker: the shipping cost %s waiting for a tracking number was removed.', FST_Waiting_Cost::note_text( $removed ) ), false );
+            do_action( 'fst_waiting_cost_saved', $order_id, null, $removed );
 
             return array(
                 'message'      => 'Waiting shipping cost removed.',
@@ -2329,11 +2338,24 @@ class FST_Order {
             return new WP_Error( 'fst_order_has_ship_mode', sprintf( 'This order is marked as gone in the box of order #%d, so it has no box of its own to put a shipping cost on. Change "How it went out" first.', $mode['with_order_id'] ) );
         }
 
-        $taken = false;
-        if ( FST_Waiting_Cost::write( $order, $normalized['label_cost'], $normalized['label_source'], $taken ) ) {
+        $outcome = '';
+        $wrote   = FST_Waiting_Cost::write( $order, $normalized['label_cost'], $normalized['label_source'], $outcome );
+        if ( FST_Waiting_Cost::ON_BOX === $outcome ) {
+            // A box took this very amount in the same moment: it is on the
+            // box and nothing waits, so no fst_waiting_cost_saved.
+            if ( $wrote ) {
+                $order->add_order_note( sprintf( 'ShipTracker: shipping cost %s saved. A box took it in the same moment: it is on the box, nothing waits.', FST_Waiting_Cost::note_text( $normalized ) ), false );
+            }
+            return array(
+                'message'      => $wrote ? 'Shipping cost saved. A box took it in the same moment: it is on the box, nothing waits.' : 'This shipping cost is already on a box: nothing waits.',
+                'order_id'     => $order_id,
+                'waiting_cost' => null,
+            );
+        }
+        if ( $wrote ) {
             // A box took the cost this change was writing over in the same
             // moment: it is stored as a new waiting cost, and is said so.
-            if ( $taken ) {
+            if ( FST_Waiting_Cost::WRITTEN_AGAIN === $outcome ) {
                 $before = null;
             }
             $now = FST_Waiting_Cost::get( $order );
