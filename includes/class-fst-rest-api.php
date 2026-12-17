@@ -193,6 +193,7 @@ class FST_REST_API {
             'fst_order_has_ship_mode' => 409,
             'fst_cost_waiting'       => 409,
             'fst_box_has_cost'       => 409,
+            'fst_order_busy'         => 409,
             'fst_create_failed'      => 500,
             'fst_cost_save_failed'   => 500,
         );

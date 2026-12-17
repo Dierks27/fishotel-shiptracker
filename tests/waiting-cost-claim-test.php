@@ -6,10 +6,13 @@
  *
  *   php tests/waiting-cost-claim-test.php
  *
- * The second request is run from inside the first, at each point between
+ * The second request comes in from inside the first, at each point between
  * the first one reading the waiting cost and finishing with it: before its
  * claim (the meta row's delete), between the claim and the box write, and
- * after the box write. Each request reads its own copy of the order over
+ * after the box write. The first one holds the order's lock there, so the
+ * second waits for it (tests/bootstrap.php runs it once the lock is free,
+ * as MySQL's GET_LOCK makes it wait); tests/waiting-cost-lock-test.php
+ * runs the two in every order. Each request reads its own copy of the order over
  * one stored order and keeps it (tests/bootstrap.php,
  * $fst_test_order_copies, fst_test_as_request()), so a request holds a
  * copy read before the other one took the cost. The order store is the posts store (HPOS off) and
@@ -136,10 +139,11 @@ foreach ( array( false, true ) as $hpos ) {
         fst_assert_same( true, $GLOBALS['fst_test_orders'][ $order_id ]->meta_reads > 0 || 'claim' !== $point, "{$point}: the request that lost read the order's meta again" );
     }
 
-    // The second request wins when it comes in before the first claims.
+    // The second request comes in before the first claims: it waits for
+    // the order's lock, which the first holds, and finds nothing.
     fst_test_order_with_cost( $base + 10 );
     list( $first, $second ) = fst_test_two_adds( $base + 10, 'claim', '1ZTESTEARLY' . $base . 'A', '1ZTESTEARLY' . $base . 'B' );
-    fst_assert_same( array( false, true ), array( $first['waiting_cost_used'], $second['waiting_cost_used'] ), 'the request that claims first has it, even if it read second' );
+    fst_assert_same( array( true, false ), array( $first['waiting_cost_used'], $second['waiting_cost_used'] ), 'the request that holds the lock has it; the other waits and finds nothing' );
 
     // -----------------------------------------------------------------------
     echo "The card button and an add at the same moment ({$store})\n";
@@ -156,9 +160,9 @@ foreach ( array( false, true ) as $hpos ) {
         return $GLOBALS['service']->set_label_cost( $card['shipment_id'], array( 'use_waiting_cost' => '1', 'box_weight' => '3' ) );
     } );
     $fst_test_before_row_delete = null;
-    fst_assert_error( $button, 'fst_no_waiting_cost', 'the button pressed while an add took the cost: refused' );
-    fst_assert_same( array( null, null ), array( FST_Shipment::get_box_cost( '1ZTESTCARD' . $base )['label_cost'], FST_Shipment::get_box_cost( '1ZTESTCARD' . $base )['box_weight'] ), 'and it wrote nothing on its box' );
-    fst_assert_same( array( true, '12.50' ), array( $added['waiting_cost_used'], fst_test_box_cost( '1ZTESTCARDADD' . $base ) ), 'the add has it' );
+    // The button holds the lock: the add that came in waits, then finds nothing.
+    fst_assert_same( array( true, '12.50', '3.00' ), array( is_array( $button ) && $button['waiting_cost_used'], FST_Shipment::get_box_cost( '1ZTESTCARD' . $base )['label_cost'], FST_Shipment::get_box_cost( '1ZTESTCARD' . $base )['box_weight'] ), 'the button that holds the lock has it, with its other field' );
+    fst_assert_same( array( false, '' ), array( $added['waiting_cost_used'], (string) fst_test_box_cost( '1ZTESTCARDADD' . $base ) ), 'the add that came in waited and found nothing' );
 
     $order_id = $base + 21;
     fst_test_order_with_cost( $order_id );
@@ -223,58 +227,6 @@ $service->set_waiting_cost( 920, array( 'label_cost' => '16', 'label_source' => 
 $fan = $service->add_tracking( array( 'order_id' => 920, 'tracking_number' => '1ZTESTMSGFAN', 'carrier' => 'ups', 'line_item_ids' => array( 9211, 9221 ), 'use_waiting_cost' => '1' ) );
 fst_assert_same( 'Tracking added to 2 source orders. The waiting shipping cost $16.00 is now on this box.', $fan['message'], 'a fan-out' );
 
-foreach ( array( false, true ) as $hpos ) {
-    $fst_test_hpos = $hpos;
-    $store         = $hpos ? 'HPOS on' : 'HPOS off';
-    $base          = $hpos ? 960 : 940;
-
-    // -----------------------------------------------------------------------
-    echo "The cost changed between an add's read and its claim ({$store})\n";
-    // -----------------------------------------------------------------------
-
-    // The owner changes the waiting cost after the add read the order and
-    // before its claim: the box gets what the deleted row held then.
-    $order_id = $base;
-    fst_test_order_with_cost( $order_id );
-    $fst_test_on_get_meta_data = function () use ( $order_id ) {
-        fst_test_as_request( function () use ( $order_id ) {
-            return $GLOBALS['service']->set_waiting_cost( $order_id, array( 'label_cost' => '13.00', 'label_source' => 'Partner A' ) );
-        } );
-    };
-    $added = fst_test_add( $order_id, '1ZTESTCHG' . $base, 1 );
-    $fst_test_on_get_meta_data = null;
-    $box   = FST_Shipment::get_box_cost( '1ZTESTCHG' . $base );
-    fst_assert_same( array( true, '13.00', 'Partner A', null ), array( $added['waiting_cost_used'], $box['label_cost'], $box['label_source'], FST_Waiting_Cost::get( $order_id ) ), "the box has the amount and source of the row it deleted ({$store})" );
-    fst_assert_same( 'Tracking added successfully! The waiting shipping cost $13.00 is now on this box.', $added['message'], "and the message names that amount ({$store})" );
-    fst_assert_same( 1, fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: the waiting shipping cost $13.00 (Partner A) moved to tracking number 1ZTESTCHG' . $base . '.' ), "and so does the note ({$store})" );
-
-    // -----------------------------------------------------------------------
-    echo "An add takes the cost while a change of it is being written ({$store})\n";
-    // -----------------------------------------------------------------------
-
-    $order_id = $base + 1;
-    fst_test_order_with_cost( $order_id );
-    $added = null;
-    $fst_test_before_meta_save = function () use ( &$added, $order_id, $base ) {
-        $added = fst_test_add( $order_id, '1ZTESTCHGW' . $base, 1 );
-    };
-    $fst_test_now = '2026-11-04 08:30:00';
-    $saved_before = count( fst_test_actions_of( 'fst_waiting_cost_saved' ) );
-    $changed      = fst_test_as_request( function () use ( $order_id ) {
-        return $GLOBALS['service']->set_waiting_cost( $order_id, array( 'label_cost' => '13.00', 'label_source' => 'Partner A' ) );
-    } );
-    $fst_test_before_meta_save = null;
-    $fst_test_now = '2026-11-02 09:00:00';
-    fst_assert_same( array( true, '12.50' ), array( $added ? $added['waiting_cost_used'] : null, fst_test_box_cost( '1ZTESTCHGW' . $base ) ), "the add took the cost as it was ({$store})" );
-    $waits = FST_Waiting_Cost::get( $order_id );
-    fst_assert_same( array( '13.00', 'Partner A', '2026-11-04 08:30:00' ), array( $waits ? $waits['label_cost'] : null, $waits ? $waits['label_source'] : null, $waits ? $waits['date'] : null ), "the change is stored as a new waiting cost ({$store})" );
-    fst_assert_same( array( 'Shipping cost saved. It waits for a tracking number.', '13.00' ), array( fst_test_key_of( $changed, 'message' ), fst_test_key_of( fst_test_key_of( $changed, 'waiting_cost' ), 'label_cost' ) ), "the answer says it waits, with the amount ({$store})" );
-    fst_assert_same( array( 1, 0 ), array( fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: shipping cost $13.00 (Partner A) saved. It waits for a tracking number.' ), fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: the shipping cost waiting for a tracking number changed from $12.50 (EverythingAquatic) to $13.00 (Partner A).' ) ), "the note is the one of a first save, not of a change ({$store})" );
-    $saved = fst_test_actions_of( 'fst_waiting_cost_saved' );
-    fst_assert_same( array( $saved_before + 1, array( $order_id, $waits, null ) ), array( count( $saved ), end( $saved ) ), "fst_waiting_cost_saved once, with before = null ({$store})" );
-}
-$fst_test_hpos = false;
-
 /** A key of an answer, or 'no answer'. */
 function fst_test_key_of( $answer, $key ) {
     return is_array( $answer ) && array_key_exists( $key, $answer ) ? $answer[ $key ] : 'no answer';
@@ -291,152 +243,102 @@ function fst_test_cents( $order_id, array $tracking_numbers ) {
     return $cents + ( $waits ? (int) round( 100 * (float) $waits['label_cost'] ) : 0 );
 }
 
-/** How many of an order's notes start with $start. */
-function fst_test_notes_starting( $order, $start ) {
-    return count( array_filter( $order->notes, function ( $note ) use ( $start ) {
-        return 0 === strpos( $note, $start );
-    } ) );
-}
-
-/** How many of an order's notes set_waiting_cost() writes (a save, a change, a removal). */
-function fst_test_set_notes( $order ) {
-    return fst_test_notes_starting( $order, 'ShipTracker: shipping cost ' ) + fst_test_notes_starting( $order, 'ShipTracker: the shipping cost ' );
-}
-
 /**
  * set_waiting_cost() as a request of its own, with an add of the order's
- * first line run from the hook $hook (a global of tests/bootstrap.php).
+ * first line coming in from the hook $hook (a global of tests/bootstrap.php,
+ * or 'fst_waiting_cost_saved': the set's own action, under its lock).
  *
- * @return array( set answer, add result or null, hook calls during the set )
+ * @return array( set answer, add result or null, fst_waiting_cost_saved calls during the set )
  */
 function fst_test_set_with_add( $order_id, $tn, $hook, array $args ) {
-    $added            = null;
-    $GLOBALS[ $hook ] = function () use ( &$added, $order_id, $tn ) {
+    global $fst_test_action_callbacks;
+    $added = null;
+    $run   = function () use ( &$added, $order_id, $tn ) {
         $added = fst_test_add( $order_id, $tn, 1 );
     };
+    if ( 'fst_waiting_cost_saved' === $hook ) {
+        $fst_test_action_callbacks[ $hook ] = function () use ( &$run, $hook ) {
+            unset( $GLOBALS['fst_test_action_callbacks'][ $hook ] );
+            $run();
+        };
+    } else {
+        $GLOBALS[ $hook ] = $run;
+    }
     $saved_before = count( fst_test_actions_of( 'fst_waiting_cost_saved' ) );
     $answer       = fst_test_as_request( function () use ( $order_id, $args ) {
         return $GLOBALS['service']->set_waiting_cost( $order_id, $args );
     } );
     $GLOBALS[ $hook ] = null;
-    $calls            = array_slice( fst_test_actions_of( 'fst_waiting_cost_saved' ), $saved_before );
-    // The add's own call (none: a box taking the cost fires nothing) is left in.
+    unset( $fst_test_action_callbacks['fst_waiting_cost_saved'] );
+    $calls = array_slice( fst_test_actions_of( 'fst_waiting_cost_saved' ), $saved_before );
     return array( $answer, $added, $calls );
 }
-
-$on_box_saved = 'Shipping cost saved. A box took it in the same moment: it is on the box, nothing waits.';
-$on_box_same  = 'This shipping cost is already on a box: nothing waits.';
-$on_box_gone  = 'No shipping cost was waiting: a box took it in the same moment.';
 
 foreach ( array( false, true ) as $hpos ) {
     $fst_test_hpos = $hpos;
     $store         = $hpos ? 'HPOS on' : 'HPOS off';
-    $base          = $hpos ? 1100 : 1000;
-    $change        = array( 'label_cost' => '13.00', 'label_source' => 'Partner A' );
-    $same          = array( 'label_cost' => '12.50', 'label_source' => 'EverythingAquatic' );
+    $base          = $hpos ? 960 : 940;
 
     // -----------------------------------------------------------------------
-    echo "A change and an add: decided by whether the change's update landed ({$store})\n";
+    echo "A change comes in while an add takes the cost ({$store})\n";
     // -----------------------------------------------------------------------
 
-    // The add claims BEFORE the change's update of the cost row: the update
-    // writes nothing, so the new amount waits as a new cost.
+    // The add holds the order's lock: the change waits, then finds nothing
+    // waiting, so it is a first save of the new amount.
     $order_id = $base;
     fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTLAND' . $order_id;
-    $fst_test_row_updates = array();
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_before_row_update', $change );
+    $changed                   = null;
+    $fst_test_on_get_meta_data = function () use ( &$changed, $order_id ) {
+        $changed = fst_test_as_request( function () use ( $order_id ) {
+            return $GLOBALS['service']->set_waiting_cost( $order_id, array( 'label_cost' => '13.00', 'label_source' => 'Partner A' ) );
+        } );
+    };
+    $added = fst_test_add( $order_id, '1ZTESTCHG' . $base, 1 );
+    $fst_test_on_get_meta_data = null;
+    $box   = FST_Shipment::get_box_cost( '1ZTESTCHG' . $base );
     $waits = FST_Waiting_Cost::get( $order_id );
-    fst_assert_same( array( true, '12.50', '13.00', 'Partner A' ), array( $added ? $added['waiting_cost_used'] : null, fst_test_box_cost( $tn ), $waits ? $waits['label_cost'] : null, $waits ? $waits['label_source'] : null ), "before the update: the box has the old amount, the new one waits ({$store})" );
-    fst_assert_same( 1250 + 1300, fst_test_cents( $order_id, array( $tn ) ), "before the update: 12.50 on the box + 13.00 waiting, 13.00 never twice ({$store})" );
-    fst_assert_same( array( 'Shipping cost saved. It waits for a tracking number.', '13.00' ), array( fst_test_key_of( $answer, 'message' ), fst_test_key_of( fst_test_key_of( $answer, 'waiting_cost' ), 'label_cost' ) ), "before the update: the answer of a first save ({$store})" );
-    fst_assert_same( 1, fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: shipping cost $13.00 (Partner A) saved. It waits for a tracking number.' ), "before the update: the note of a first save ({$store})" );
-    fst_assert_same( array( array( $order_id, $waits, null ) ), $calls, "before the update: fst_waiting_cost_saved once, before = null ({$store})" );
-    fst_assert_same( array( $hpos ? 'hpos' : 'cpt', false ), $fst_test_row_updates ? array( $fst_test_row_updates[0][0], $fst_test_row_updates[0][2] ) : array(), "before the update: the active store's update said nothing was changed ({$store})" );
-
-    // The add claims AFTER the change's update landed, before the change
-    // looks again: the box has the new amount and NOTHING waits.
-    $order_id = $base + 1;
-    fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTLAND' . $order_id;
-    $fst_test_row_updates = array();
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_after_row_update', $change );
-    $box = FST_Shipment::get_box_cost( $tn );
-    fst_assert_same( array( true, '13.00', 'Partner A', null ), array( $added ? $added['waiting_cost_used'] : null, $box ? $box['label_cost'] : null, $box ? $box['label_source'] : null, FST_Waiting_Cost::get( $order_id ) ), "after the update: the box has the new amount and nothing waits ({$store})" );
-    fst_assert_same( 1300, fst_test_cents( $order_id, array( $tn ) ), "after the update: 13.00 in all, never twice ({$store})" );
-    fst_assert_same( array( $on_box_saved, null ), array( fst_test_key_of( $answer, 'message' ), fst_test_key_of( $answer, 'waiting_cost' ) ), "after the update: the answer says a box took it ({$store})" );
-    fst_assert_same( 1, fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: shipping cost $13.00 (Partner A) saved. A box took it in the same moment: it is on the box, nothing waits.' ), "after the update: the note says the same ({$store})" );
-    fst_assert_same( array( 0, 0 ), array( fst_test_notes_starting( $fst_test_orders[ $order_id ], 'ShipTracker: the shipping cost waiting for a tracking number changed' ), fst_test_notes_starting( $fst_test_orders[ $order_id ], 'ShipTracker: shipping cost $13.00 (Partner A) saved. It waits' ) ), "after the update: no note says it waits ({$store})" );
-    fst_assert_same( array(), $calls, "after the update: fst_waiting_cost_saved not fired (nothing waits) ({$store})" );
-    fst_assert_same( array( $hpos ? 'hpos' : 'cpt', true ), $fst_test_row_updates ? array( $fst_test_row_updates[0][0], $fst_test_row_updates[0][2] ) : array(), "after the update: the active store's update said it changed the row ({$store})" );
-
-    // Only the source changes (the amount row's update changes nothing):
-    // the row read just before the update held this amount, so it landed.
-    $order_id = $base + 2;
-    fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTLAND' . $order_id;
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_after_row_update', array( 'label_cost' => '12.50', 'label_source' => 'Partner A' ) );
-    $box = FST_Shipment::get_box_cost( $tn );
-    fst_assert_same( array( '12.50', 'Partner A', null, $on_box_saved ), array( $box ? $box['label_cost'] : null, $box ? $box['label_source'] : null, FST_Waiting_Cost::get( $order_id ), fst_test_key_of( $answer, 'message' ) ), "a source-only change, add after the update: on the box, nothing waits ({$store})" );
-    fst_assert_same( 1250, fst_test_cents( $order_id, array( $tn ) ), "a source-only change: 12.50 once ({$store})" );
-
-    $order_id = $base + 3;
-    fst_test_order_with_cost( $order_id );
-    $answer = $service->set_waiting_cost( $order_id, array( 'label_cost' => '12.50', 'label_source' => 'Partner A' ) );
-    $waits  = FST_Waiting_Cost::get( $order_id );
-    fst_assert_same( array( '12.50', 'Partner A', 'Shipping cost saved. It waits for a tracking number.' ), array( $waits['label_cost'], $waits['label_source'], $answer['message'] ), "a source-only change with no add: it waits, changed ({$store})" );
-    fst_assert_same( 1, fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: the shipping cost waiting for a tracking number changed from $12.50 (EverythingAquatic) to $12.50 (Partner A).' ), "and the note is the one of a change ({$store})" );
-    fst_assert_same( 1, count( array_filter( $fst_test_orders[ $order_id ]->get_meta_data(), function ( $m ) { return '_fst_waiting_cost' === $m->key; } ) ), "and one cost row is stored ({$store})" );
+    fst_assert_same( array( true, '12.50', 'EverythingAquatic' ), array( $added['waiting_cost_used'], $box['label_cost'], $box['label_source'] ), "the box has what waited when the add held the lock ({$store})" );
+    fst_assert_same( 'Tracking added successfully! The waiting shipping cost $12.50 is now on this box.', $added['message'], "and the message names that amount ({$store})" );
+    fst_assert_same( 1, fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: the waiting shipping cost $12.50 (EverythingAquatic) moved to tracking number 1ZTESTCHG' . $base . '.' ), "and so does the note ({$store})" );
+    fst_assert_same( array( '13.00', 'Partner A' ), array( $waits ? $waits['label_cost'] : null, $waits ? $waits['label_source'] : null ), "the change waits, as a first save ({$store})" );
+    fst_assert_same( array( 'Shipping cost saved. It waits for a tracking number.', '13.00' ), array( fst_test_key_of( $changed, 'message' ), fst_test_key_of( fst_test_key_of( $changed, 'waiting_cost' ), 'label_cost' ) ), "the change's answer says so ({$store})" );
+    fst_assert_same( 1, fst_test_note_count( $fst_test_orders[ $order_id ], 'ShipTracker: shipping cost $13.00 (Partner A) saved. It waits for a tracking number.' ), "with the note of a first save ({$store})" );
 
     // -----------------------------------------------------------------------
-    echo "An unchanged re-save and an add ({$store})\n";
+    echo "An add comes in while a change, a re-save or a removal holds the lock ({$store})\n";
     // -----------------------------------------------------------------------
 
-    // The add claims before the re-save looks: never written again.
-    $order_id = $base + 4;
-    fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTSAME' . $order_id;
-    $notes_before = fst_test_set_notes( $fst_test_orders[ $order_id ] );
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_before_meta_read', $same );
-    fst_assert_same( array( true, '12.50', null ), array( $added ? $added['waiting_cost_used'] : null, fst_test_box_cost( $tn ), FST_Waiting_Cost::get( $order_id ) ), "re-save, add before its look: on the box, nothing waits ({$store})" );
-    fst_assert_same( 1250, fst_test_cents( $order_id, array( $tn ) ), "re-save, add before its look: 12.50 once ({$store})" );
-    fst_assert_same( array( $on_box_same, null ), array( fst_test_key_of( $answer, 'message' ), fst_test_key_of( $answer, 'waiting_cost' ) ), "re-save, add before its look: the answer ({$store})" );
-    fst_assert_same( array( 0, array() ), array( fst_test_set_notes( $fst_test_orders[ $order_id ] ) - $notes_before, $calls ), "re-save, add before its look: no note of the save, no hook ({$store})" );
-
-    // The add claims after the re-save looked: the re-save wrote nothing.
-    $order_id = $base + 5;
-    fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTSAME' . $order_id;
-    $notes_before = fst_test_set_notes( $fst_test_orders[ $order_id ] );
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_after_meta_read', $same );
-    fst_assert_same( array( true, '12.50', null ), array( $added ? $added['waiting_cost_used'] : null, fst_test_box_cost( $tn ), FST_Waiting_Cost::get( $order_id ) ), "re-save, add after its look: on the box, nothing waits ({$store})" );
-    fst_assert_same( 1250, fst_test_cents( $order_id, array( $tn ) ), "re-save, add after its look: 12.50 once ({$store})" );
-    fst_assert_same( 0, fst_test_set_notes( $fst_test_orders[ $order_id ] ) - $notes_before, "re-save, add after its look: no note of the save ({$store})" );
-
-    // -----------------------------------------------------------------------
-    echo "A removal and an add ({$store})\n";
-    // -----------------------------------------------------------------------
-
-    // The add claims before the removal's delete.
-    $order_id = $base + 6;
-    fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTGONE' . $order_id;
-    $notes_before = fst_test_set_notes( $fst_test_orders[ $order_id ] );
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_before_row_delete', array( 'label_cost' => '' ) );
-    fst_assert_same( array( true, '12.50', null ), array( $added ? $added['waiting_cost_used'] : null, fst_test_box_cost( $tn ), FST_Waiting_Cost::get( $order_id ) ), "removal, add before its delete: on the box, nothing waits ({$store})" );
-    fst_assert_same( 1250, fst_test_cents( $order_id, array( $tn ) ), "removal, add before its delete: 12.50 once ({$store})" );
-    fst_assert_same( array( $on_box_gone, null ), array( fst_test_key_of( $answer, 'message' ), fst_test_key_of( $answer, 'waiting_cost' ) ), "removal, add before its delete: the answer ({$store})" );
-    fst_assert_same( array( 0, 0, array() ), array( fst_test_notes_starting( $fst_test_orders[ $order_id ], 'ShipTracker: the shipping cost $12.50 (EverythingAquatic) waiting for a tracking number was removed' ), fst_test_set_notes( $fst_test_orders[ $order_id ] ) - $notes_before, $calls ), "removal, add before its delete: no removed note, no hook ({$store})" );
-
-    // The add comes after the removal: nothing to take.
-    $order_id = $base + 7;
-    fst_test_order_with_cost( $order_id );
-    $tn = '1ZTESTGONE' . $order_id;
-    list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, 'fst_test_after_row_update', array( 'label_cost' => '' ) );
-    $added = fst_test_add( $order_id, $tn, 1 );
-    fst_assert_same( array( 'Waiting shipping cost removed.', false, null, null ), array( fst_test_key_of( $answer, 'message' ), $added['waiting_cost_used'], fst_test_box_cost( $tn ), FST_Waiting_Cost::get( $order_id ) ), "removal, then an add: removed, the box has no cost ({$store})" );
-    fst_assert_same( 0, fst_test_cents( $order_id, array( $tn ) ), "removal, then an add: 0 in all ({$store})" );
-    fst_assert_same( 1, count( $calls ), "removal: fst_waiting_cost_saved once ({$store})" );
+    $cases = array(
+        'a change'             => array( array( 'label_cost' => '13.00', 'label_source' => 'Partner A' ), 'fst_test_before_meta_save', array( '13.00', 'Partner A' ), 'ShipTracker: the shipping cost waiting for a tracking number changed from $12.50 (EverythingAquatic) to $13.00 (Partner A).' ),
+        'a source-only change' => array( array( 'label_cost' => '12.50', 'label_source' => 'Partner A' ), 'fst_test_before_meta_save', array( '12.50', 'Partner A' ), 'ShipTracker: the shipping cost waiting for a tracking number changed from $12.50 (EverythingAquatic) to $12.50 (Partner A).' ),
+        'an unchanged re-save' => array( array( 'label_cost' => '12.50', 'label_source' => 'EverythingAquatic' ), 'fst_waiting_cost_saved', array( '12.50', 'EverythingAquatic' ), null ),
+        'a removal'            => array( array( 'label_cost' => '' ), 'fst_test_before_row_delete', null, 'ShipTracker: the shipping cost $12.50 (EverythingAquatic) waiting for a tracking number was removed.' ),
+    );
+    $n = 0;
+    foreach ( $cases as $what => $case ) {
+        $order_id = $base + 1 + $n++;
+        fst_test_order_with_cost( $order_id );
+        $tn           = '1ZTESTWAIT' . $order_id;
+        $notes_before = count( $fst_test_orders[ $order_id ]->notes );
+        $saves_before = $fst_test_orders[ $order_id ]->saves;
+        $fst_test_row_updates = array();
+        list( $answer, $added, $calls ) = fst_test_set_with_add( $order_id, $tn, $case[1], $case[0] );
+        $box = FST_Shipment::get_box_cost( $tn );
+        // The set finished first, then the add took what it left.
+        fst_assert_same( array( null !== $case[2], $case[2] ? $case[2][0] : null, $case[2] ? $case[2][1] : null, null ), array( $added ? $added['waiting_cost_used'] : 'no add', $box ? $box['label_cost'] : null, $box ? $box['label_source'] : null, FST_Waiting_Cost::get( $order_id ) ), "{$what}: the add waited, then took what the set left ({$store})" );
+        fst_assert_same( $case[2] ? (int) round( 100 * (float) $case[2][0] ) : 0, fst_test_cents( $order_id, array( $tn ) ), "{$what}: the amount once, on the box or waiting ({$store})" );
+        if ( $case[2] ) {
+            fst_assert_same( array( 'Shipping cost saved. It waits for a tracking number.', $case[2][0] ), array( fst_test_key_of( $answer, 'message' ), fst_test_key_of( fst_test_key_of( $answer, 'waiting_cost' ), 'label_cost' ) ), "{$what}: the set's answer names what it left waiting ({$store})" );
+        } else {
+            fst_assert_same( array( 'Waiting shipping cost removed.', null ), array( fst_test_key_of( $answer, 'message' ), fst_test_key_of( $answer, 'waiting_cost' ) ), "{$what}: the set's answer ({$store})" );
+        }
+        $set_notes = array_values( array_filter( array_slice( $fst_test_orders[ $order_id ]->notes, $notes_before ), function ( $note ) {
+            return 0 === strpos( $note, 'ShipTracker:' ) && false === strpos( $note, 'moved to tracking number' );
+        } ) );
+        fst_assert_same( null === $case[3] ? array() : array( $case[3] ), $set_notes, "{$what}: its note ({$store})" );
+        fst_assert_same( 1, count( $calls ), "{$what}: fst_waiting_cost_saved once ({$store})" );
+        fst_assert_same( array(), $fst_test_row_updates, "{$what}: no meta row updated by its id ({$store})" );
+    }
 }
 $fst_test_hpos = false;
 
@@ -453,8 +355,8 @@ $_POST = array( 'fst_tracking_nonce_field' => 'valid', 'fst_tracking_number' => 
 $service->save_tracking_data( 930 );
 $_POST = array();
 $fst_test_before_row_delete = null;
-fst_assert_same( array( null, '12.50', true ), array( fst_test_box_cost( '1ZTESTFORMA' ), fst_test_box_cost( '1ZTESTFORMB' ), $second['waiting_cost_used'] ), 'the order form\'s save claims too: one box has the cost' );
-fst_assert_same( false, fst_test_last_form_used(), 'and its fst_tracking_added result says it did not use it' );
+fst_assert_same( array( '12.50', null, false ), array( fst_test_box_cost( '1ZTESTFORMA' ), fst_test_box_cost( '1ZTESTFORMB' ), $second['waiting_cost_used'] ), 'the order form\'s save holds the lock too: its box has the cost, the add that came in waited and found nothing' );
+fst_assert_same( true, fst_test_last_form_used(), 'and its fst_tracking_added result says it used it' );
 
 /** waiting_cost_used of the last fst_tracking_added that came from the order form. */
 function fst_test_last_form_used() {

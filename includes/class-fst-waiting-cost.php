@@ -130,219 +130,155 @@ class FST_Waiting_Cost {
         return self::get( $order );
     }
 
-    /** write() outcomes: stored and waiting; a box took what this change wrote over, so it was stored as a new waiting cost; a box took this very amount, so nothing waits. */
-    const WRITTEN       = 'written';
-    const WRITTEN_AGAIN = 'written_again';
-    const ON_BOX        = 'on_box';
+    /** How long a request waits for an order's lock, in seconds. */
+    const LOCK_WAIT = 5;
 
     /**
-     * Store a waiting cost on an order. An unchanged amount and source keep
-     * the day they were saved and who saved them.
+     * The name of an order's lock: the table prefix and the order id,
+     * within MySQL's 64 characters.
      *
-     * One waiting cost is on a box or waiting, never both, and a saved
-     * change is never silently dropped. So a change of a stored cost is
-     * decided by whether its update of the cost row landed (the row was
-     * there when it was written — update_cost_row()), never by the row
-     * being gone afterwards:
-     * - it landed: never written again. When the row is gone afterwards a
-     *   box took the new amount in the same moment ($outcome ON_BOX).
-     * - it did not land (a box had already taken the old amount): the
-     *   change is written as a NEW waiting cost ($outcome WRITTEN_AGAIN).
-     * An unchanged re-save writes nothing; when its row is gone a box took
-     * exactly this cost ($outcome ON_BOX, false returned).
-     *
-     * @param WC_Order    $order
-     * @param string      $cost    Normalised amount.
-     * @param string|null $source  Normalised source.
-     * @param string      $outcome Set to WRITTEN, WRITTEN_AGAIN, ON_BOX or '' (unchanged, still waits).
-     * @return bool Whether anything was written.
+     * @param int $order_id
+     * @return string
      */
-    public static function write( $order, $cost, $source, &$outcome = null ) {
-        $outcome = '';
-        $before  = self::get( $order );
-        $id      = $before ? self::cost_row_id( $order ) : 0;
-        if ( $before && $before['label_cost'] === $cost && $before['label_source'] === $source ) {
-            if ( $id && ! self::stored_row( $order, $id ) ) {
-                self::reload( $order );
-                $outcome = self::ON_BOX;
-            }
+    public static function lock_name( $order_id ) {
+        global $wpdb;
+        $name = 'fst_waiting_cost_' . $wpdb->prefix . absint( $order_id );
+        if ( strlen( $name ) > 64 ) {
+            $name = 'fst_waiting_cost_' . substr( md5( $wpdb->prefix ), 0, 12 ) . '_' . absint( $order_id );
+        }
+        return $name;
+    }
+
+    /**
+     * Take the lock of an order. Every operation that reads and then writes
+     * a waiting cost holds it (set, change, remove; a box taking the cost;
+     * a removed box bringing it back), so two requests on one order run one
+     * after the other. Let it go with unlock(), in a finally block.
+     *
+     * @param int $order_id The order that holds (or would hold) the cost.
+     * @return bool|WP_Error true = held; false = the database gives no named
+     *                       locks (go on without one: the claim still keeps a
+     *                       cost off two boxes); WP_Error fst_order_busy (409)
+     *                       when another request held it for LOCK_WAIT seconds.
+     */
+    public static function lock( $order_id ) {
+        $got = self::lock_statement( 'get', $order_id );
+        if ( null === $got ) {
+            self::log_no_locks();
             return false;
         }
-
-        if ( ! $id ) {
-            $order->update_meta_data( self::META_COST, $cost );
+        if ( 1 !== (int) $got ) {
+            return new WP_Error( 'fst_order_busy', 'This order is being changed in another window. Try again in a moment.', array( 'status' => 409 ) );
         }
-        $order->update_meta_data( self::META_SOURCE, null === $source ? '' : $source );
-        $order->update_meta_data( self::META_DATE, current_time( 'mysql' ) );
-        $order->update_meta_data( self::META_BY, function_exists( 'get_current_user_id' ) ? get_current_user_id() : 0 );
-        $order->save();
-        if ( ! $id ) {
-            $outcome = self::WRITTEN;
-            return true;
-        }
-
-        // The amount last: a box that takes the cost from here on takes the
-        // new source with it.
-        if ( self::update_cost_row( $order, $id, $cost ) ) {
-            $outcome = self::stored_row( $order, $id ) ? self::WRITTEN : self::ON_BOX;
-            self::reload( $order );
-            return true;
-        }
-
-        $outcome = self::WRITTEN_AGAIN;
-        self::write_new( $order, $cost, $source );
         return true;
     }
 
     /**
-     * Update the `_fst_waiting_cost` row by its meta id and say whether the
-     * update LANDED: the row was there when the amount was written.
+     * Let go of an order's lock taken with lock().
      *
-     * The answer is the active store's own: HPOS — the order data store's
-     * update_meta() (WooCommerce's UPDATE by meta id on wc_orders_meta,
-     * true only when a row changed; it also keeps the posts copy in step in
-     * compatibility mode); posts store — update_metadata_by_mid(), exactly
-     * what WooCommerce's posts order store calls for this update (and whose
-     * answer it drops), true only when a row changed. Both also say false
-     * for a row that already held this amount (only the source changes, or
-     * another request wrote the same amount), so the row is read by its
-     * meta id just before: false from the store with that row holding this
-     * amount is an update that landed; with the row gone it did not.
-     *
-     * @param WC_Order $order
-     * @param int      $meta_id
-     * @param string   $cost
-     * @return bool
+     * @param int $order_id
      */
-    private static function update_cost_row( $order, $meta_id, $cost ) {
-        $held = self::stored_row( $order, $meta_id );
-        if ( ! $held ) {
-            return false;
-        }
-        // The order object holds the new amount too: a save the store makes
-        // of the object itself (HPOS) then copies nothing old.
-        $order->update_meta_data( self::META_COST, $cost );
-        if ( self::hpos() ) {
-            $changed = $order->get_data_store()->update_meta( $order, (object) array( 'id' => (int) $meta_id, 'key' => self::META_COST, 'value' => $cost ) );
-        } else {
-            $changed = update_metadata_by_mid( 'post', (int) $meta_id, $cost, self::META_COST );
-        }
-        if ( $changed ) {
-            return true;
-        }
-        return isset( $held->meta_value ) && is_scalar( $held->meta_value ) && (string) $held->meta_value === (string) $cost;
+    public static function unlock( $order_id ) {
+        self::lock_statement( 'let go', $order_id );
     }
 
     /**
-     * Write a waiting cost as new rows: the order's meta is read again from
-     * the store, then the four keys are added (WooCommerce deletes the rows
-     * of a key it still knows and adds a new one).
+     * Run $work holding the lock of an order, and let it go however $work
+     * ends (an answer, an error, an exception).
+     *
+     * @param int      $order_id
+     * @param callable $work
+     * @return mixed What $work returned, or WP_Error fst_order_busy (then $work did not run).
+     */
+    public static function locked( $order_id, callable $work ) {
+        $lock = self::lock( $order_id );
+        if ( is_wp_error( $lock ) ) {
+            return $lock;
+        }
+        try {
+            return $work();
+        } finally {
+            if ( $lock ) {
+                self::unlock( $order_id );
+            }
+        }
+    }
+
+    /**
+     * The two statements of the lock: MySQL's named lock through $wpdb.
+     * A statement is used here because the order stores' meta methods
+     * cannot make one request wait for another. GET_LOCK waits up to
+     * LOCK_WAIT seconds and answers 1 (held), 0 (not in time) or NULL (an
+     * error); the database frees the lock by itself when the connection
+     * ends, so a PHP request that stops half way never leaves it held.
+     *
+     * @param string $what     'get' or 'let go'.
+     * @param int    $order_id
+     * @return string|null The statement's answer.
+     */
+    private static function lock_statement( $what, $order_id ) {
+        global $wpdb;
+        if ( 'get' === $what ) {
+            return $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, %d )', self::lock_name( $order_id ), self::LOCK_WAIT ) );
+        }
+        return $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', self::lock_name( $order_id ) ) );
+    }
+
+    /** One line in the WooCommerce log, once per request: the database gave no named lock. */
+    private static function log_no_locks() {
+        static $logged = false;
+        if ( $logged || ! function_exists( 'wc_get_logger' ) ) {
+            return;
+        }
+        $logged = true;
+        wc_get_logger()->warning( 'The database gave no named lock for a waiting shipping cost, so the change went on without one.', array( 'source' => 'shiptracker' ) );
+    }
+
+    /**
+     * An order read again from the database (its meta past WooCommerce's
+     * caches), for a decision made under its lock.
+     *
+     * @param int $order_id
+     * @return WC_Order|false
+     */
+    public static function fresh( $order_id ) {
+        $order = wc_get_order( absint( $order_id ) );
+        if ( $order ) {
+            self::reload( $order );
+        }
+        return $order;
+    }
+
+    /**
+     * Store a waiting cost on an order read fresh under its lock, through
+     * the order object (WooCommerce's own save, with its copy between the
+     * posts and the HPOS tables): a change of the cost that waits, or a
+     * first save. An unchanged amount and source write nothing and keep
+     * the day they were saved and who saved them.
      *
      * @param WC_Order    $order
-     * @param string      $cost
-     * @param string|null $source
+     * @param string      $cost   Normalised amount.
+     * @param string|null $source Normalised source.
+     * @return array|null What was written (get() shape), or null when nothing changed.
      */
-    private static function write_new( $order, $cost, $source ) {
-        self::reload( $order );
-        $order->add_meta_data( self::META_COST, $cost, true );
-        $order->add_meta_data( self::META_SOURCE, null === $source ? '' : $source, true );
-        $order->add_meta_data( self::META_DATE, current_time( 'mysql' ), true );
-        $order->add_meta_data( self::META_BY, function_exists( 'get_current_user_id' ) ? get_current_user_id() : 0, true );
-        $order->save();
-    }
-
-    /**
-     * The meta id of the order object's `_fst_waiting_cost` row (0 = none known).
-     *
-     * @param WC_Order $order
-     * @return int
-     */
-    private static function cost_row_id( $order ) {
-        if ( ! method_exists( $order, 'get_meta_data' ) ) {
-            return 0;
-        }
-        foreach ( $order->get_meta_data() as $meta ) {
-            if ( self::META_COST === $meta->key && ! empty( $meta->id ) ) {
-                return (int) $meta->id;
-            }
-        }
-        return 0;
-    }
-
-    /**
-     * The order's meta rows as they are stored now, read through the active
-     * order store (its read_meta(); with HPOS its cache of the order is
-     * cleared first, so the rows come from the table).
-     *
-     * @param WC_Order $order
-     * @return object[] meta_id, meta_key, meta_value.
-     */
-    private static function stored_rows( $order ) {
-        if ( ! method_exists( $order, 'get_data_store' ) ) {
-            return array();
-        }
-        $store = $order->get_data_store();
-        if ( self::hpos() ) {
-            $store->clear_cached_data( array( $order->get_id() ) );
-        }
-        $rows = $store->read_meta( $order );
-        return is_array( $rows ) ? $rows : array();
-    }
-
-    /**
-     * One stored meta row of the order by its id, or null when it is gone.
-     *
-     * @param WC_Order $order
-     * @param int      $meta_id
-     * @return object|null
-     */
-    private static function stored_row( $order, $meta_id ) {
-        foreach ( self::stored_rows( $order ) as $row ) {
-            if ( isset( $row->meta_id ) && (int) $row->meta_id === (int) $meta_id ) {
-                return $row;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * What a cost row read from the store held, with the source, date and
-     * who of the same read — get()'s shape — or null when that row is gone
-     * or does not read as an amount.
-     *
-     * @param object[] $rows    stored_rows() result.
-     * @param int      $meta_id The cost row.
-     * @return array|null
-     */
-    private static function from_rows( array $rows, $meta_id ) {
-        $values = array();
-        $cost   = null;
-        foreach ( $rows as $row ) {
-            if ( ! isset( $row->meta_id, $row->meta_key ) ) {
-                continue;
-            }
-            if ( (int) $row->meta_id === (int) $meta_id ) {
-                $cost = $row->meta_value;
-            } elseif ( ! array_key_exists( $row->meta_key, $values ) ) {
-                $values[ $row->meta_key ] = $row->meta_value;
-            }
-        }
-        if ( ! is_scalar( $cost ) || '' === trim( (string) $cost ) ) {
+    public static function write( $order, $cost, $source ) {
+        $before = self::get( $order );
+        if ( $before && $before['label_cost'] === $cost && $before['label_source'] === $source ) {
             return null;
         }
-        $cost = FST_Label_Cost::parse_money( (string) $cost );
-        if ( null === $cost || is_wp_error( $cost ) ) {
-            return null;
-        }
-        $text = function ( $key ) use ( $values ) {
-            return isset( $values[ $key ] ) && is_scalar( $values[ $key ] ) ? (string) $values[ $key ] : '';
-        };
-        return array(
+
+        $now = array(
             'label_cost'   => $cost,
-            'label_source' => '' !== $text( self::META_SOURCE ) ? $text( self::META_SOURCE ) : null,
-            'date'         => '' !== $text( self::META_DATE ) ? $text( self::META_DATE ) : null,
-            'by'           => absint( $text( self::META_BY ) ),
+            'label_source' => $source,
+            'date'         => current_time( 'mysql' ),
+            'by'           => function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0,
         );
+        $order->update_meta_data( self::META_COST, $cost );
+        $order->update_meta_data( self::META_SOURCE, null === $source ? '' : $source );
+        $order->update_meta_data( self::META_DATE, $now['date'] );
+        $order->update_meta_data( self::META_BY, $now['by'] );
+        $order->save();
+        return $now;
     }
 
     /** Whether the HPOS tables are the active order store. */
@@ -378,27 +314,15 @@ class FST_Waiting_Cost {
     }
 
     /**
-     * Remove what waits on an order, as a claim: only when this request's
-     * delete of the cost row removed it.
-     *
-     * @param WC_Order $order
-     * @return array|null What was removed (get() shape, as the store held it), or null
-     *                    (nothing waited, or a box took it in the same moment).
-     */
-    public static function remove( $order ) {
-        return self::claim( $order );
-    }
-
-    /**
      * Claim the waiting cost of $order for one box: only one request can
      * have it, however close together two come (two tabs, a double click).
+     * Callers hold the order's lock and pass the order read fresh (fresh());
+     * the claim keeps a cost off two boxes on a database without named
+     * locks too.
      *
      * The claim is the delete of the `_fst_waiting_cost` meta row by its id
      * in the active order store, and the request whose delete removed the
-     * row has it (see delete_meta_row()). What it has is what the store
-     * held just before that delete: the cost row read by its id (with the
-     * source, date and who of the same read), not the copy of the order
-     * this request read earlier — the owner may have changed it since. The other three keys are then
+     * row has it (see delete_meta_row()). The other three keys are then
      * removed through the order object and saved, which also clears
      * WooCommerce's caches of the order. A request that loses gets null and
      * writes nothing.
@@ -407,22 +331,18 @@ class FST_Waiting_Cost {
      * @return array|null get() result as it was claimed, or null (nothing waits / taken by another request).
      */
     public static function claim( $order ) {
-        if ( ! self::get( $order ) || ! method_exists( $order, 'get_meta_data' ) ) {
+        $waiting = self::get( $order );
+        if ( ! $waiting || ! method_exists( $order, 'get_meta_data' ) ) {
             return null;
         }
 
-        $waiting = null;
+        $won = false;
         foreach ( $order->get_meta_data() as $meta ) {
-            if ( self::META_COST !== $meta->key || empty( $meta->id ) ) {
-                continue;
+            if ( self::META_COST === $meta->key && ! empty( $meta->id ) && self::delete_meta_row( $order, $meta ) ) {
+                $won = true;
             }
-            $now = self::from_rows( self::stored_rows( $order ), (int) $meta->id );
-            if ( $now && self::delete_meta_row( $order, $meta ) ) {
-                $waiting = $now;
-            }
-            break;
         }
-        if ( ! $waiting ) {
+        if ( ! $won ) {
             // Another request has it. Read the order's meta again from the
             // database: this request's copy (and WooCommerce's cache of it)
             // still shows the cost, and the answer must not say it waits.

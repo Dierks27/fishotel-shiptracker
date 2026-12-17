@@ -398,8 +398,10 @@ function fst_lock_pair( $label, $start_waits, array $ops ) {
         return $calls;
     };
 
-    $check = function ( array $results, array $order, $run, $stuck ) use ( &$ctx, $ops, $start_waits ) {
+    $orders_seen = array();
+    $check       = function ( array $results, array $order, $run, $stuck ) use ( &$ctx, &$orders_seen, $ops, $start_waits ) {
         global $fst_test_orders;
+        $orders_seen[ implode( ' then ', $order ) ] = true;
         $order_id = $ctx['order_id'];
         fst_lock_expect( false, $stuck, 'the two requests never wait for each other forever', $run );
         foreach ( $results as $name => $result ) {
@@ -408,7 +410,7 @@ function fst_lock_pair( $label, $start_waits, array $ops ) {
         // Every request that reads and writes the cost held the order's lock.
         $locking = array();
         foreach ( $ops as $name => $op ) {
-            $refused_before = 'card' === $op[0] && is_wp_error( $results[ $name ] );
+            $refused_before = 'card' === $op[0] && is_wp_error( $results[ $name ] ) && ! in_array( $name, $order, true );
             if ( ! $refused_before ) {
                 $locking[] = $name;
             }
@@ -423,10 +425,11 @@ function fst_lock_pair( $label, $start_waits, array $ops ) {
         foreach ( $ctx['boxes'] as $tn => $box ) {
             $state['boxes'][ $tn ] = $box;
         }
+        // A card refused before its lock read that nothing waited: after the other request.
         $sequence = $order;
         foreach ( $ops as $name => $op ) {
             if ( ! in_array( $name, $sequence, true ) ) {
-                array_unshift( $sequence, $name );
+                $sequence[] = $name;
             }
         }
         $notes = array();
@@ -456,6 +459,8 @@ function fst_lock_pair( $label, $start_waits, array $ops ) {
     $before = $GLOBALS['fst_test_failed'];
     $runs   = fst_lock_every_order( $setup, $check, $label );
     fst_assert_same( $before, $GLOBALS['fst_test_failed'], "{$label}: {$runs} orders of events, each one as the two requests done one after the other" );
+    $both = array_keys( $ops );
+    fst_assert_same( true, isset( $orders_seen[ $both[0] . ' then ' . $both[1] ], $orders_seen[ $both[1] . ' then ' . $both[0] ] ), "{$label}: each of the two had the lock first in some run (" . implode( ', ', array_keys( $orders_seen ) ) . ')' );
 }
 
 $old   = array( '12.50', 'EverythingAquatic' );
@@ -508,6 +513,8 @@ function fst_lock_request( callable $call ) {
     return fst_test_as_request( function () use ( $call ) {
         try {
             return $call();
+        } catch ( FST_Test_Lock_Wait $wait ) {
+            throw $wait; // It waits for the lock: run again once it is free.
         } catch ( Throwable $e ) {
             return array( 'throwable' => get_class( $e ) . ': ' . $e->getMessage() );
         }
@@ -569,7 +576,9 @@ foreach ( array( false, true ) as $hpos ) {
                     if ( ! $fired && $count === $k ) {
                         $fired = true;
                         fst_lock_disarm();
-                        $added = fst_lock_add( $order_id, '1ZLOCKPT' . $order_id );
+                        fst_test_call_hook( function () use ( &$added, $order_id ) {
+                            $added = fst_lock_add( $order_id, '1ZLOCKPT' . $order_id );
+                        } );
                         return;
                     }
                     $arm_all();
@@ -605,12 +614,13 @@ foreach ( array( false, true ) as $hpos ) {
     // named 13.00 while the box had 12.50). With the lock it waits for the add.
     $order_id = $base + 60;
     fst_lock_order( $order_id );
-    $changed                  = null;
-    $fst_test_after_meta_read = function () use ( &$changed, $order_id ) {
+    $changed                    = null;
+    $fst_test_before_row_delete = function () use ( &$changed, $order_id ) {
         $changed = fst_lock_set( $order_id, array( 'label_cost' => '13.00', 'label_source' => 'Partner A' ) );
     };
-    $added                    = fst_lock_add( $order_id, '1ZLOCKLOST' . $order_id );
-    $fst_test_after_meta_read = null;
+    $added                      = fst_lock_add( $order_id, '1ZLOCKLOST' . $order_id );
+    $fst_test_before_row_delete = null;
+    fst_assert_same( true, null !== $changed, "the change came in between the add's read and its delete ({$store})" );
     fst_assert_same( array( array( '12.50', 'EverythingAquatic' ), array( '13.00', 'Partner A' ) ), array( fst_lock_box( '1ZLOCKLOST' . $order_id ), fst_lock_waits( $order_id ) ), "the box has what it took, the change waits ({$store})" );
     fst_assert_same( 'Tracking added successfully! The waiting shipping cost $12.50 is now on this box.', is_array( $added ) && isset( $added['message'] ) ? $added['message'] : $added, "the add's answer names what is on its box ({$store})" );
     fst_assert_same( array( '13.00', 'Partner A' ), is_array( $changed ) && isset( $changed['waiting_cost']['label_cost'] ) ? array( $changed['waiting_cost']['label_cost'], $changed['waiting_cost']['label_source'] ) : $changed, "the change's answer names what waits ({$store})" );
@@ -664,7 +674,7 @@ echo "The lock not had in time\n";
 function fst_lock_snapshot( $order_id ) {
     global $fst_test_orders, $wpdb;
     return array(
-        $fst_test_orders[ $order_id ]->get_meta_data(),
+        json_encode( $fst_test_orders[ $order_id ]->get_meta_data() ),
         $fst_test_orders[ $order_id ]->notes,
         isset( $wpdb->tables[ $wpdb->prefix . 'fst_shipments' ] ) ? $wpdb->tables[ $wpdb->prefix . 'fst_shipments' ] : array(),
         count( fst_test_actions_of( 'fst_waiting_cost_saved' ) ),
