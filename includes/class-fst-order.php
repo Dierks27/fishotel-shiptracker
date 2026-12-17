@@ -2329,7 +2329,13 @@ class FST_Order {
             return new WP_Error( 'fst_order_has_ship_mode', sprintf( 'This order is marked as gone in the box of order #%d, so it has no box of its own to put a shipping cost on. Change "How it went out" first.', $mode['with_order_id'] ) );
         }
 
-        if ( FST_Waiting_Cost::write( $order, $normalized['label_cost'], $normalized['label_source'] ) ) {
+        $taken = false;
+        if ( FST_Waiting_Cost::write( $order, $normalized['label_cost'], $normalized['label_source'], $taken ) ) {
+            // A box took the cost this change was writing over in the same
+            // moment: it is stored as a new waiting cost, and is said so.
+            if ( $taken ) {
+                $before = null;
+            }
             $now = FST_Waiting_Cost::get( $order );
             $order->add_order_note(
                 $before

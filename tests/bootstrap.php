@@ -553,6 +553,9 @@ $fst_test_before_meta_read = null;
 /** @var callable|null Run once when a copy of an order (FST_Test_Order_Copy) starts to save its meta. */
 $fst_test_before_meta_save = null;
 
+/** @var callable|null Run once when a copy of an order hands out its meta list (get_meta_data()): between a read and a claim. */
+$fst_test_on_get_meta_data = null;
+
 /** @var array Every read_meta() of an order store: the order id. And every clear_cached_data(): the ids. */
 $fst_test_meta_reads   = array();
 $fst_test_cache_clears = array();
@@ -640,6 +643,12 @@ class FST_Test_Order_Copy extends WC_Order {
     }
 
     public function get_meta_data() {
+        global $fst_test_on_get_meta_data;
+        if ( $fst_test_on_get_meta_data ) {
+            $callback                  = $fst_test_on_get_meta_data;
+            $fst_test_on_get_meta_data = null;
+            call_user_func( $callback );
+        }
         $list = array();
         foreach ( $this->rows as $row ) {
             if ( 'deleted' !== $row['state'] ) {

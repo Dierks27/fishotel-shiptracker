@@ -134,15 +134,29 @@ class FST_Waiting_Cost {
      * Store a waiting cost on an order. An unchanged amount and source keep
      * the day they were saved and who saved them.
      *
+     * A change writes over the stored rows by their meta ids. When the
+     * cost row is no longer stored afterwards (a box took the cost in the
+     * same moment: its claim deleted the row this write was updating, and
+     * WooCommerce's update of a missing row writes nothing), the cost is
+     * written again as a NEW waiting cost and $taken says so.
+     *
      * @param WC_Order    $order
      * @param string      $cost   Normalised amount.
      * @param string|null $source Normalised source.
+     * @param bool        $taken  Set to true when what this write would have changed had been taken by a box.
      * @return bool Whether anything changed.
      */
-    public static function write( $order, $cost, $source ) {
+    public static function write( $order, $cost, $source, &$taken = null ) {
+        $taken  = false;
         $before = self::get( $order );
+        $id     = $before ? self::cost_row_id( $order ) : 0;
         if ( $before && $before['label_cost'] === $cost && $before['label_source'] === $source ) {
-            return false;
+            if ( ! $id || self::stored_row( $order, $id ) ) {
+                return false;
+            }
+            $taken = true;
+            self::write_new( $order, $cost, $source );
+            return true;
         }
 
         $order->update_meta_data( self::META_COST, $cost );
@@ -151,7 +165,144 @@ class FST_Waiting_Cost {
         $order->update_meta_data( self::META_BY, function_exists( 'get_current_user_id' ) ? get_current_user_id() : 0 );
         $order->save();
 
+        if ( $id && ! self::stored_row( $order, $id ) ) {
+            $taken = true;
+            self::write_new( $order, $cost, $source );
+        }
+
         return true;
+    }
+
+    /**
+     * Write a waiting cost as new rows: the order's meta is read again from
+     * the store, then the four keys are added (WooCommerce deletes the rows
+     * of a key it still knows and adds a new one).
+     *
+     * @param WC_Order    $order
+     * @param string      $cost
+     * @param string|null $source
+     */
+    private static function write_new( $order, $cost, $source ) {
+        self::reload( $order );
+        $order->add_meta_data( self::META_COST, $cost, true );
+        $order->add_meta_data( self::META_SOURCE, null === $source ? '' : $source, true );
+        $order->add_meta_data( self::META_DATE, current_time( 'mysql' ), true );
+        $order->add_meta_data( self::META_BY, function_exists( 'get_current_user_id' ) ? get_current_user_id() : 0, true );
+        $order->save();
+    }
+
+    /**
+     * The meta id of the order object's `_fst_waiting_cost` row (0 = none known).
+     *
+     * @param WC_Order $order
+     * @return int
+     */
+    private static function cost_row_id( $order ) {
+        if ( ! method_exists( $order, 'get_meta_data' ) ) {
+            return 0;
+        }
+        foreach ( $order->get_meta_data() as $meta ) {
+            if ( self::META_COST === $meta->key && ! empty( $meta->id ) ) {
+                return (int) $meta->id;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * The order's meta rows as they are stored now, read through the active
+     * order store (its read_meta(); with HPOS its cache of the order is
+     * cleared first, so the rows come from the table).
+     *
+     * @param WC_Order $order
+     * @return object[] meta_id, meta_key, meta_value.
+     */
+    private static function stored_rows( $order ) {
+        if ( ! method_exists( $order, 'get_data_store' ) ) {
+            return array();
+        }
+        $store = $order->get_data_store();
+        if ( self::hpos() ) {
+            $store->clear_cached_data( array( $order->get_id() ) );
+        }
+        $rows = $store->read_meta( $order );
+        return is_array( $rows ) ? $rows : array();
+    }
+
+    /**
+     * One stored meta row of the order by its id, or null when it is gone.
+     *
+     * @param WC_Order $order
+     * @param int      $meta_id
+     * @return object|null
+     */
+    private static function stored_row( $order, $meta_id ) {
+        foreach ( self::stored_rows( $order ) as $row ) {
+            if ( isset( $row->meta_id ) && (int) $row->meta_id === (int) $meta_id ) {
+                return $row;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * What a cost row read from the store held, with the source, date and
+     * who of the same read — get()'s shape — or null when that row is gone
+     * or does not read as an amount.
+     *
+     * @param object[] $rows    stored_rows() result.
+     * @param int      $meta_id The cost row.
+     * @return array|null
+     */
+    private static function from_rows( array $rows, $meta_id ) {
+        $values = array();
+        $cost   = null;
+        foreach ( $rows as $row ) {
+            if ( ! isset( $row->meta_id, $row->meta_key ) ) {
+                continue;
+            }
+            if ( (int) $row->meta_id === (int) $meta_id ) {
+                $cost = $row->meta_value;
+            } elseif ( ! array_key_exists( $row->meta_key, $values ) ) {
+                $values[ $row->meta_key ] = $row->meta_value;
+            }
+        }
+        if ( ! is_scalar( $cost ) || '' === trim( (string) $cost ) ) {
+            return null;
+        }
+        $cost = FST_Label_Cost::parse_money( (string) $cost );
+        if ( null === $cost || is_wp_error( $cost ) ) {
+            return null;
+        }
+        $text = function ( $key ) use ( $values ) {
+            return isset( $values[ $key ] ) && is_scalar( $values[ $key ] ) ? (string) $values[ $key ] : '';
+        };
+        return array(
+            'label_cost'   => $cost,
+            'label_source' => '' !== $text( self::META_SOURCE ) ? $text( self::META_SOURCE ) : null,
+            'date'         => '' !== $text( self::META_DATE ) ? $text( self::META_DATE ) : null,
+            'by'           => absint( $text( self::META_BY ) ),
+        );
+    }
+
+    /** Whether the HPOS tables are the active order store. */
+    private static function hpos() {
+        return class_exists( 'Automattic\WooCommerce\Utilities\OrderUtil' )
+            && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+    }
+
+    /**
+     * Read the order's meta again from the store (with HPOS, past its cache).
+     *
+     * @param WC_Order $order
+     */
+    private static function reload( $order ) {
+        if ( self::hpos() && method_exists( $order, 'get_data_store' ) ) {
+            $order->get_data_store()->clear_cached_data( array( $order->get_id() ) );
+        }
+        if ( method_exists( $order, 'read_meta_data' ) ) {
+            $order->read_meta_data( true );
+        }
     }
 
     /**
@@ -172,7 +323,10 @@ class FST_Waiting_Cost {
      *
      * The claim is the delete of the `_fst_waiting_cost` meta row by its id
      * in the active order store, and the request whose delete removed the
-     * row has it (see delete_meta_row()). The other three keys are then
+     * row has it (see delete_meta_row()). What it has is what the store
+     * held just before that delete: the cost row read by its id (with the
+     * source, date and who of the same read), not the copy of the order
+     * this request read earlier — the owner may have changed it since. The other three keys are then
      * removed through the order object and saved, which also clears
      * WooCommerce's caches of the order. A request that loses gets null and
      * writes nothing.
@@ -181,24 +335,26 @@ class FST_Waiting_Cost {
      * @return array|null get() result as it was claimed, or null (nothing waits / taken by another request).
      */
     public static function claim( $order ) {
-        $waiting = self::get( $order );
-        if ( ! $waiting || ! method_exists( $order, 'get_meta_data' ) ) {
+        if ( ! self::get( $order ) || ! method_exists( $order, 'get_meta_data' ) ) {
             return null;
         }
 
-        $won = false;
+        $waiting = null;
         foreach ( $order->get_meta_data() as $meta ) {
-            if ( self::META_COST === $meta->key && ! empty( $meta->id ) && self::delete_meta_row( $order, $meta ) ) {
-                $won = true;
+            if ( self::META_COST !== $meta->key || empty( $meta->id ) ) {
+                continue;
             }
+            $now = self::from_rows( self::stored_rows( $order ), (int) $meta->id );
+            if ( $now && self::delete_meta_row( $order, $meta ) ) {
+                $waiting = $now;
+            }
+            break;
         }
-        if ( ! $won ) {
+        if ( ! $waiting ) {
             // Another request has it. Read the order's meta again from the
             // database: this request's copy (and WooCommerce's cache of it)
             // still shows the cost, and the answer must not say it waits.
-            if ( method_exists( $order, 'read_meta_data' ) ) {
-                $order->read_meta_data( true );
-            }
+            self::reload( $order );
             return null;
         }
 
@@ -228,10 +384,7 @@ class FST_Waiting_Cost {
      * @return bool
      */
     private static function delete_meta_row( $order, $meta ) {
-        $hpos = class_exists( 'Automattic\WooCommerce\Utilities\OrderUtil' )
-            && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
-
-        if ( $hpos ) {
+        if ( self::hpos() ) {
             $store = $order->get_data_store();
             return (bool) $store->delete_meta( $order, (object) array( 'id' => (int) $meta->id, 'key' => $meta->key, 'value' => $meta->value ) );
         }
