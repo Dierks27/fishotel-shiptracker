@@ -285,6 +285,30 @@ class FST_Waiting_Cost {
     }
 
     /**
+     * The orders whose META_TAKEN list may name the box of $tracking_number:
+     * found by meta through wc_get_orders() (either order store), a LIKE on
+     * the stored list. Each one is still to be checked with box_took_cost().
+     *
+     * @param string $tracking_number
+     * @return int[]
+     */
+    public static function orders_remembering_box( $tracking_number ) {
+        $tracking_number = (string) $tracking_number;
+        if ( '' === $tracking_number ) {
+            return array();
+        }
+        $order_ids = wc_get_orders( array(
+            'meta_key'     => self::META_TAKEN,
+            'meta_value'   => $tracking_number,
+            'meta_compare' => 'LIKE',
+            'limit'        => -1,
+            'return'       => 'ids',
+            'status'       => 'any',
+        ) );
+        return array_values( array_unique( array_map( 'absint', (array) $order_ids ) ) );
+    }
+
+    /**
      * Forget that the box of $tracking_number took a waiting cost of $order.
      *
      * @param WC_Order $order

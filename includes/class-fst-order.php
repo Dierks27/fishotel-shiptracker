@@ -1315,21 +1315,7 @@ class FST_Order {
      * @return array
      */
     private function waiting_cost_from_removed_box( $row, array $box, array $result ) {
-        $order  = wc_get_order( $row->order_id );
-        $holder = null;
-        $candidates = array( $order );
-        if ( $order ) {
-            $wrapper_id = absint( $order->get_meta( '_fishotel_fulfilled_by_order' ) );
-            if ( $wrapper_id && $wrapper_id !== (int) $order->get_id() ) {
-                $candidates[] = wc_get_order( $wrapper_id );
-            }
-        }
-        foreach ( $candidates as $candidate ) {
-            if ( $candidate && FST_Waiting_Cost::box_took_cost( $candidate, $row->tracking_number ) ) {
-                $holder = $candidate;
-                break;
-            }
-        }
+        $holder = $this->removed_box_holder( $row, $box );
         if ( ! $holder ) {
             return $result;
         }
@@ -1356,6 +1342,54 @@ class FST_Order {
         $result['waiting_cost_order_id'] = (int) $holder->get_id();
         $result['waiting_cost']          = $now;
         return $result;
+    }
+
+    /**
+     * The order that remembers the removed box took its waiting cost. Looked
+     * for on the order of the removed row and the orders the box had rows
+     * on just before it went, each with its combined order — then, as the
+     * order whose row went earlier is in none of those (its row was removed
+     * first and the cost moved to another order's row), on every order whose
+     * list names the tracking number.
+     *
+     * @param object $row The removed row.
+     * @param array  $box get_box_cost() of the box before it went.
+     * @return WC_Order|null
+     */
+    private function removed_box_holder( $row, array $box ) {
+        $ids = array( (int) $row->order_id );
+        foreach ( isset( $box['order_ids'] ) ? (array) $box['order_ids'] : array() as $order_id ) {
+            $ids[] = (int) $order_id;
+        }
+        $checked = array();
+        foreach ( array( 'near', 'search' ) as $round ) {
+            if ( 'search' === $round ) {
+                $ids = FST_Waiting_Cost::orders_remembering_box( $row->tracking_number );
+            }
+            foreach ( $ids as $order_id ) {
+                $order = $order_id ? wc_get_order( $order_id ) : false;
+                if ( ! $order ) {
+                    continue;
+                }
+                $candidates = array( $order );
+                if ( 'near' === $round ) {
+                    $wrapper_id = absint( $order->get_meta( '_fishotel_fulfilled_by_order' ) );
+                    if ( $wrapper_id && $wrapper_id !== (int) $order->get_id() ) {
+                        $candidates[] = wc_get_order( $wrapper_id );
+                    }
+                }
+                foreach ( $candidates as $candidate ) {
+                    if ( ! $candidate || isset( $checked[ (int) $candidate->get_id() ] ) ) {
+                        continue;
+                    }
+                    $checked[ (int) $candidate->get_id() ] = true;
+                    if ( FST_Waiting_Cost::box_took_cost( $candidate, $row->tracking_number ) ) {
+                        return $candidate;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**

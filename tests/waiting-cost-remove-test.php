@@ -213,6 +213,120 @@ fst_assert_same( array( '16.00', true, 200 ), array( FST_Waiting_Cost::get( 200 
 fst_assert_same( true, in_array( $back( '1ZTESTFANRM', '$16.00 (EverythingAquatic)' ), $fst_test_orders[200]->notes, true ), 'the note is on the combined order' );
 
 // ---------------------------------------------------------------------------
+echo "A shared box removed row by row: the cost comes back to the order that held it\n";
+// ---------------------------------------------------------------------------
+
+/** How many of an order's notes are exactly $text. */
+function fst_test_notes_of( $order_id, $text ) {
+    return count( array_filter( $GLOBALS['fst_test_orders'][ $order_id ]->notes, function ( $note ) use ( $text ) {
+        return $note === $text;
+    } ) );
+}
+
+/** The fst_waiting_cost_saved calls for one order. */
+function fst_test_saved_for( $order_id ) {
+    return count( array_filter( fst_test_actions_of( 'fst_waiting_cost_saved' ), function ( $call ) use ( $order_id ) {
+        return $call[0] === $order_id;
+    } ) );
+}
+
+/** [ amount, source ] waiting on an order, or null. */
+function fst_test_waits( $order_id ) {
+    $waiting = FST_Waiting_Cost::get( $order_id );
+    return $waiting ? array( $waiting['label_cost'], $waiting['label_source'] ) : null;
+}
+
+/** The row id of $order_id in the box of $tracking_number. */
+function fst_test_row_of( $tracking_number, $order_id ) {
+    foreach ( fst_test_rows_of( $tracking_number ) as $row ) {
+        if ( (int) $row['order_id'] === $order_id ) {
+            return (int) $row['id'];
+        }
+    }
+    return 0;
+}
+
+/**
+ * Remove the rows of a box one by one, in the order of $order_ids; the
+ * answers, in the same order.
+ */
+function fst_test_remove_in_order( $tracking_number, array $order_ids ) {
+    $answers = array();
+    foreach ( $order_ids as $order_id ) {
+        $answers[] = fst_test_remove( fst_test_row_of( $tracking_number, $order_id ) );
+    }
+    return $answers;
+}
+
+// Two source orders of one combined order; the box took a SOURCE order's own cost.
+foreach ( array( 'its own row first' => array( 401, 402 ), 'the other row first' => array( 402, 401 ) ) as $how => $removal ) {
+    $base = 400 + ( 401 === $removal[0] ? 0 : 10 );
+    $c    = $base;
+    $s1   = $base + 1;
+    $s2   = $base + 2;
+    $tn   = '1ZTESTSRC' . $base;
+    $fst_test_orders[ $c ]  = new WC_Order( $c, array( $c * 10 ), array( '_fishotel_is_fulfillment' => '1', '_fishotel_fulfillment_sources' => $s1 . ',' . $s2 ), 'fulfillment' );
+    $fst_test_orders[ $s1 ] = new WC_Order( $s1, array( $s1 * 10 + 1 ), array( '_fishotel_fulfilled_by_order' => $c ) );
+    $fst_test_orders[ $s2 ] = new WC_Order( $s2, array( $s2 * 10 + 1 ), array( '_fishotel_fulfilled_by_order' => $c ) );
+    $service->add_tracking( array( 'order_id' => $c, 'tracking_number' => $tn, 'carrier' => 'ups', 'line_item_ids' => array( $s1 * 10 + 1, $s2 * 10 + 1 ) ) );
+    $service->set_waiting_cost( $s1, array( 'label_cost' => '5', 'label_source' => 'Partner A' ) );
+    $took = $service->set_label_cost( fst_test_row_of( $tn, $s1 ), array( 'use_waiting_cost' => '1', 'waiting_from_order_id' => $s1 ) );
+    fst_assert_same( array( true, null ), array( fst_test_key( $took, 'waiting_cost_used' ), fst_test_waits( $s1 ) ), "source's cost, {$how}: the box took it" );
+
+    $saved   = fst_test_saved_for( $s1 );
+    $order   = 401 === $removal[0] ? array( $s1, $s2 ) : array( $s2, $s1 );
+    $answers = fst_test_remove_in_order( $tn, $order );
+    fst_assert_same( array( false, true, $s1 ), array( fst_test_key( $answers[0], 'waiting_cost_back' ), fst_test_key( $answers[1], 'waiting_cost_back' ), fst_test_key( $answers[1], 'waiting_cost_order_id' ) ), "source's cost, {$how}: back with the last row, on the source order" );
+    fst_assert_same( array( array( '5.00', 'Partner A' ), null, null ), array( fst_test_waits( $s1 ), fst_test_waits( $s2 ), fst_test_waits( $c ) ), "source's cost, {$how}: it waits on that order only" );
+    fst_assert_same( array( 1, 1 ), array( fst_test_notes_of( $s1, $back( $tn, '$5.00 (Partner A)' ) ), fst_test_saved_for( $s1 ) - $saved ), "source's cost, {$how}: one note, one fst_waiting_cost_saved" );
+    fst_assert_same( 'Tracking removed. Its shipping cost $5.00 (Partner A) waits for a tracking number again.', fst_test_key( $answers[1], 'message' ), "source's cost, {$how}: the answer says so" );
+}
+
+// The combined order's own cost, its rows removed the other way round.
+$fst_test_orders[420] = new WC_Order( 420, array( 4200 ), array( '_fishotel_is_fulfillment' => '1', '_fishotel_fulfillment_sources' => '421,422' ), 'fulfillment' );
+$fst_test_orders[421] = new WC_Order( 421, array( 4211 ), array( '_fishotel_fulfilled_by_order' => 420 ) );
+$fst_test_orders[422] = new WC_Order( 422, array( 4221 ), array( '_fishotel_fulfilled_by_order' => 420 ) );
+$service->set_waiting_cost( 420, array( 'label_cost' => '16', 'label_source' => 'EverythingAquatic' ) );
+$service->add_tracking( array( 'order_id' => 420, 'tracking_number' => '1ZTESTFANREV', 'carrier' => 'ups', 'line_item_ids' => array( 4211, 4221 ), 'use_waiting_cost' => '1' ) );
+$answers = fst_test_remove_in_order( '1ZTESTFANREV', array( 422, 421 ) );
+fst_assert_same( array( false, true, array( '16.00', 'EverythingAquatic' ) ), array( fst_test_key( $answers[0], 'waiting_cost_back' ), fst_test_key( $answers[1], 'waiting_cost_back' ), fst_test_waits( 420 ) ), 'the combined order\'s cost, the second source\'s row first: back on the combined order' );
+
+// The same tracking number added by hand on two unrelated orders.
+foreach ( array( 'the holder\'s row first' => true, 'the other order\'s row first' => false ) as $how => $holder_first ) {
+    $a  = $holder_first ? 430 : 440;
+    $b  = $a + 1;
+    $tn = '1ZTESTHAND' . $a;
+    $fst_test_orders[ $a ] = new WC_Order( $a, array( $a * 10 + 1 ) );
+    $fst_test_orders[ $b ] = new WC_Order( $b, array( $b * 10 + 1 ) );
+    $service->set_waiting_cost( $a, array( 'label_cost' => '7', 'label_source' => 'Partner A' ) );
+    $service->add_tracking( array( 'order_id' => $a, 'tracking_number' => $tn, 'carrier' => 'ups', 'line_item_ids' => array( $a * 10 + 1 ), 'use_waiting_cost' => '1' ) );
+    $service->add_tracking( array( 'order_id' => $b, 'tracking_number' => $tn, 'carrier' => 'ups', 'line_item_ids' => array( $b * 10 + 1 ) ) );
+    $saved   = fst_test_saved_for( $a );
+    $answers = fst_test_remove_in_order( $tn, $holder_first ? array( $a, $b ) : array( $b, $a ) );
+    fst_assert_same( array( false, true, $a ), array( fst_test_key( $answers[0], 'waiting_cost_back' ), fst_test_key( $answers[1], 'waiting_cost_back' ), fst_test_key( $answers[1], 'waiting_cost_order_id' ) ), "two orders by hand, {$how}: back with the last row" );
+    fst_assert_same( array( array( '7.00', 'Partner A' ), null ), array( fst_test_waits( $a ), fst_test_waits( $b ) ), "two orders by hand, {$how}: on the order that held it" );
+    fst_assert_same( array( 1, 1, 0 ), array( fst_test_notes_of( $a, $back( $tn, '$7.00 (Partner A)' ) ), fst_test_saved_for( $a ) - $saved, count( array_filter( $fst_test_orders[ $b ]->notes, function ( $note ) {
+        return false !== strpos( $note, 'shipping cost' );
+    } ) ) ), "two orders by hand, {$how}: one note and one fst_waiting_cost_saved, no shipping-cost note on the other order" );
+    fst_assert_same( false, FST_Waiting_Cost::box_took_cost( $fst_test_orders[ $a ], $tn ), "two orders by hand, {$how}: the box is forgotten" );
+}
+
+// Three rows: nothing until the last one goes, then once.
+$fst_test_orders[450] = new WC_Order( 450, array( 4501 ) );
+$fst_test_orders[451] = new WC_Order( 451, array( 4511 ) );
+$fst_test_orders[452] = new WC_Order( 452, array( 4521 ) );
+$service->set_waiting_cost( 450, array( 'label_cost' => '9.10', 'label_source' => 'EverythingAquatic' ) );
+$service->add_tracking( array( 'order_id' => 450, 'tracking_number' => '1ZTESTTHREE', 'carrier' => 'ups', 'line_item_ids' => array( 4501 ), 'use_waiting_cost' => '1' ) );
+$service->add_tracking( array( 'order_id' => 451, 'tracking_number' => '1ZTESTTHREE', 'carrier' => 'ups', 'line_item_ids' => array( 4511 ) ) );
+$service->add_tracking( array( 'order_id' => 452, 'tracking_number' => '1ZTESTTHREE', 'carrier' => 'ups', 'line_item_ids' => array( 4521 ) ) );
+$saved   = fst_test_saved_for( 450 );
+$answers = fst_test_remove_in_order( '1ZTESTTHREE', array( 450, 451 ) );
+fst_assert_same( array( false, false, null, true ), array( fst_test_key( $answers[0], 'waiting_cost_back' ), fst_test_key( $answers[1], 'waiting_cost_back' ), fst_test_waits( 450 ), FST_Waiting_Cost::box_took_cost( $fst_test_orders[450], '1ZTESTTHREE' ) ), 'three rows: two removed, nothing back yet, the marker stays where it is' );
+$last = fst_test_remove( fst_test_row_of( '1ZTESTTHREE', 452 ) );
+fst_assert_same( array( true, 450, array( '9.10', 'EverythingAquatic' ) ), array( fst_test_key( $last, 'waiting_cost_back' ), fst_test_key( $last, 'waiting_cost_order_id' ), fst_test_waits( 450 ) ), 'three rows: the last one brings it back to the order that held it' );
+fst_assert_same( array( 1, 1, null, null ), array( fst_test_notes_of( 450, $back( '1ZTESTTHREE', '$9.10 (EverythingAquatic)' ) ), fst_test_saved_for( 450 ) - $saved, fst_test_waits( 451 ), fst_test_waits( 452 ) ), 'three rows: once' );
+
+// ---------------------------------------------------------------------------
 echo "waiting_from_order_id: the order whose cost the card showed\n";
 // ---------------------------------------------------------------------------
 

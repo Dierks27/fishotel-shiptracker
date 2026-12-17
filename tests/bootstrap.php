@@ -129,15 +129,23 @@ function wc_get_order( $order_id ) {
 }
 
 /**
- * The two shapes the plugin uses, as ids: orders whose meta_key equals
- * meta_value, or (meta_compare EXISTS) orders that have meta_key at all.
+ * The shapes the plugin uses, as ids: orders whose meta_key equals
+ * meta_value, (meta_compare EXISTS) orders that have meta_key at all, or
+ * (meta_compare LIKE) orders whose stored meta_key value contains
+ * meta_value, letter case ignored, as MySQL's LIKE on the serialized value.
  */
 function wc_get_orders( $args ) {
     global $fst_test_orders;
-    $ids    = array();
-    $exists = isset( $args['meta_compare'] ) && 'EXISTS' === $args['meta_compare'];
+    $ids     = array();
+    $compare = isset( $args['meta_compare'] ) ? $args['meta_compare'] : '=';
     foreach ( $fst_test_orders as $order_id => $order ) {
-        if ( $exists ? $order->has_meta( $args['meta_key'] ) : (string) $order->get_meta( $args['meta_key'] ) === (string) $args['meta_value'] ) {
+        if ( 'LIKE' === $compare ) {
+            $stored = $order->has_meta( $args['meta_key'] ) ? $order->get_meta( $args['meta_key'] ) : null;
+            $match  = null !== $stored && false !== stripos( is_scalar( $stored ) ? (string) $stored : serialize( $stored ), (string) $args['meta_value'] );
+        } else {
+            $match = 'EXISTS' === $compare ? $order->has_meta( $args['meta_key'] ) : (string) $order->get_meta( $args['meta_key'] ) === (string) $args['meta_value'];
+        }
+        if ( $match ) {
             $ids[] = $order_id;
         }
     }
