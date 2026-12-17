@@ -764,6 +764,63 @@ $page_url = admin_url( 'admin.php?page=fst-analytics' );
                 </tr>
             </tbody>
         </table>
+
+        <!-- Shipping costs saved on an order before its tracking number -->
+        <?php $fst_waiting = $cost_report['waiting_costs']; ?>
+        <h4 style="margin: 20px 0 8px;"><?php esc_html_e( 'Costs Waiting for a Tracking Number', 'fishotel-shiptracker' ); ?></h4>
+        <p style="color: #666; font-size: 12px; margin: 0 0 8px; max-width: 900px;">
+            <?php esc_html_e( 'Shipping costs saved on an order before its tracking number was known (a box a supplier ships). Every such order is listed, whatever the date range. A waiting cost is in none of the figures above until it is on a box.', 'fishotel-shiptracker' ); ?>
+        </p>
+        <?php if ( $fst_waiting['orders'] > 0 ) : ?>
+            <p style="font-size: 13px; margin: 0 0 8px;">
+                <?php
+                echo wp_kses_post( sprintf(
+                    /* translators: 1: number of orders, 2: total waiting */
+                    _n(
+                        '%1$d order has a shipping cost waiting: %2$s.',
+                        '%1$d orders have a shipping cost waiting: %2$s in all.',
+                        (int) $fst_waiting['orders'],
+                        'fishotel-shiptracker'
+                    ),
+                    (int) $fst_waiting['orders'],
+                    wc_price( (float) $fst_waiting['total'] )
+                ) );
+                ?>
+            </p>
+            <table class="widefat striped" style="max-width: 900px;">
+                <thead>
+                    <tr>
+                        <th><?php esc_html_e( 'Order', 'fishotel-shiptracker' ); ?></th>
+                        <th><?php esc_html_e( 'Shipping Cost', 'fishotel-shiptracker' ); ?></th>
+                        <th><?php esc_html_e( 'Bought Through', 'fishotel-shiptracker' ); ?></th>
+                        <th><?php esc_html_e( 'Waiting Since', 'fishotel-shiptracker' ); ?></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ( $fst_waiting['list'] as $fst_waiting_row ) : ?>
+                        <tr>
+                            <td><a href="<?php echo esc_url( $fst_waiting_row['url'] ); ?>">#<?php echo esc_html( $fst_waiting_row['number'] ); ?></a></td>
+                            <td><?php echo $fst_money( $fst_waiting_row['label_cost'] ); // phpcs:ignore WordPress.Security.EscapeOutput -- wc_price() markup. ?></td>
+                            <td><?php echo null !== $fst_waiting_row['label_source'] ? esc_html( $fst_waiting_row['label_source'] ) : '&mdash;'; ?></td>
+                            <td><?php echo esc_html( FST_Waiting_Cost::show_date( $fst_waiting_row['date'] ) ); ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+            <?php if ( $fst_waiting['more'] > 0 ) : ?>
+                <p style="font-size: 12px; color: #666; margin: 6px 0 0;">
+                    <?php
+                    printf(
+                        /* translators: %d: number of orders not listed */
+                        esc_html( _n( 'The oldest 20 are listed; %d more is waiting.', 'The oldest 20 are listed; %d more are waiting.', (int) $fst_waiting['more'], 'fishotel-shiptracker' ) ),
+                        (int) $fst_waiting['more']
+                    );
+                    ?>
+                </p>
+            <?php endif; ?>
+        <?php else : ?>
+            <p style="color: #999; margin: 0;"><?php esc_html_e( 'No shipping cost is waiting for a tracking number.', 'fishotel-shiptracker' ); ?></p>
+        <?php endif; ?>
     </div>
 
     <!-- Supplies -->

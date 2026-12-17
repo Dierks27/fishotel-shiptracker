@@ -181,6 +181,7 @@ The plugin exposes REST endpoints under the `fst/v1` namespace (`https://fishote
 | `/fst/v1/shipment/{id}/cost` | POST | Admin | Record or change what the box of that shipment cost |
 | `/fst/v1/shipping-options` | GET | Admin | The standard boxes (with what each starts with), label sources and supplies saved in Settings |
 | `/fst/v1/order/{id}/ship-mode` | POST | Admin | Mark an order with no label of its own: local pickup, or went in another order's box |
+| `/fst/v1/order/{id}/waiting-cost` | POST | Admin | Save, change or remove the shipping cost that waits on an order for its tracking number |
 | `/fst/v1/shipment/{id}/recheck` | POST | Admin | Force a tracking update |
 | `/fst/v1/analytics` | GET | Admin | Status counts and late shipments |
 | `/fst/v1/track` | POST | Public | Customer lookup by order number + billing email |

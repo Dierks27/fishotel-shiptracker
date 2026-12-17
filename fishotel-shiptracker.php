@@ -3,7 +3,7 @@
  * Plugin Name: FisHotel ShipTracker
  * Plugin URI: https://fishotel.com
  * Description: Self-hosted shipment tracking for WooCommerce. Tracks UPS & USPS packages, sends automated email notifications, and provides a branded tracking page for customers.
- * Version: 1.10.1
+ * Version: 1.10.2
  * Author: FisHotel
  * Author URI: https://fishotel.com
  * Text Domain: fishotel-shiptracker
@@ -19,7 +19,7 @@
 defined( 'ABSPATH' ) || exit;
 
 // Plugin constants
-define( 'FST_VERSION', '1.10.1' );
+define( 'FST_VERSION', '1.10.2' );
 define( 'FST_DB_VERSION', '1.5.0' );
 define( 'FST_PLUGIN_FILE', __FILE__ );
 define( 'FST_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
@@ -135,6 +135,7 @@ final class FisHotel_ShipTracker {
         require_once FST_PLUGIN_DIR . 'includes/class-fst-label-cost.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-supplies.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-ship-mode.php';
+        require_once FST_PLUGIN_DIR . 'includes/class-fst-waiting-cost.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-tracker.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-order.php';
         require_once FST_PLUGIN_DIR . 'includes/class-fst-settings.php';

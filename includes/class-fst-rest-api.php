@@ -75,6 +75,10 @@ class FST_REST_API {
                 'materials'       => array(
                     'description' => 'Optional. { lines: [ { supply_id or supply (name), qty } ], foam_cost, paper_cost }. Supplies are listed by GET /shipping-options.',
                 ),
+                // Validated by the service, like the cost fields.
+                'use_waiting_cost' => array(
+                    'description' => 'Optional. true / "1": this box takes the shipping cost waiting on the order (POST /order/{id}/waiting-cost). Not with label_cost.',
+                ),
             ),
         ) );
 
@@ -91,6 +95,14 @@ class FST_REST_API {
         register_rest_route( $this->namespace, '/order/(?P<id>\d+)/ship-mode', array(
             'methods'             => WP_REST_Server::CREATABLE,
             'callback'            => array( $this, 'set_order_ship_mode' ),
+            'permission_callback' => array( $this, 'admin_check' ),
+        ) );
+
+        // The shipping cost that waits on an order for its tracking number
+        // (admin): label_cost ('' / null removes it), label_source. Order meta only.
+        register_rest_route( $this->namespace, '/order/(?P<id>\d+)/waiting-cost', array(
+            'methods'             => WP_REST_Server::CREATABLE,
+            'callback'            => array( $this, 'set_order_waiting_cost' ),
             'permission_callback' => array( $this, 'admin_check' ),
         ) );
 
@@ -178,6 +190,10 @@ class FST_REST_API {
             'fst_shipment_not_found' => 404,
             'fst_duplicate_tracking' => 409,
             'fst_order_has_shipments' => 409,
+            'fst_order_has_ship_mode' => 409,
+            'fst_cost_waiting'       => 409,
+            'fst_box_has_cost'       => 409,
+            'fst_order_busy'         => 409,
             'fst_create_failed'      => 500,
             'fst_cost_save_failed'   => 500,
         );
@@ -228,7 +244,8 @@ class FST_REST_API {
      * to 400 (bad input), 404 (order) or 409 (duplicate on this order).
      */
     public function add_shipment( $request ) {
-        $order_id = absint( $request->get_param( 'order_id' ) );
+        $raw_id   = $request->get_param( 'order_id' );
+        $order_id = is_scalar( $raw_id ) && ! is_bool( $raw_id ) ? absint( $raw_id ) : 0;
 
         // Resolve "order not found" up front: for a regular order with no
         // line_item_ids the service would otherwise answer with the
@@ -239,7 +256,7 @@ class FST_REST_API {
         }
 
         $args = array( 'order_id' => $order_id );
-        foreach ( array( 'tracking_number', 'carrier', 'line_item_ids', 'ship_date', 'label_cost', 'box_weight', 'box_dims', 'label_source' ) as $field ) {
+        foreach ( array( 'tracking_number', 'carrier', 'line_item_ids', 'ship_date', 'label_cost', 'box_weight', 'box_dims', 'label_source', 'use_waiting_cost' ) as $field ) {
             $value = $request->get_param( $field );
             if ( null !== $value ) {
                 $args[ $field ] = $value;
@@ -263,7 +280,9 @@ class FST_REST_API {
     /**
      * POST /shipment/{id}/cost
      *
-     * Body: any of label_cost, box_weight, box_dims, label_source, materials.
+     * Body: any of label_cost, box_weight, box_dims, label_source, materials,
+     * use_waiting_cost (the box takes the cost waiting on its order) and
+     * waiting_from_order_id (which order's cost: its own or its combined order).
      * A key sent with an empty value (or JSON null) clears that field; a key
      * that is not sent is left as it is. Delegates to
      * FST_Order::set_label_cost(), which writes to the box of the shipment's
@@ -271,7 +290,7 @@ class FST_REST_API {
      */
     public function set_shipment_cost( $request ) {
         $args = array();
-        foreach ( array_merge( FST_Label_Cost::FIELDS, array( 'materials' ) ) as $field ) {
+        foreach ( array_merge( FST_Label_Cost::FIELDS, array( 'materials', 'use_waiting_cost', 'waiting_from_order_id' ) ) as $field ) {
             // has_param(), not get_param(): an explicit null must count as sent.
             if ( $request->has_param( $field ) ) {
                 $args[ $field ] = $request->get_param( $field );
@@ -304,6 +323,31 @@ class FST_REST_API {
         }
 
         $result = $this->order_service()->set_ship_mode( absint( $request['id'] ), $args );
+
+        if ( is_wp_error( $result ) ) {
+            return $this->error_response( $result );
+        }
+
+        return new WP_REST_Response( $result, 200 );
+    }
+
+    /**
+     * POST /order/{id}/waiting-cost
+     *
+     * Body: label_cost (an amount of 0 or more; '' or JSON null removes
+     * it), optional label_source. Delegates to FST_Order::set_waiting_cost().
+     * 200 with message, order_id, waiting_cost; 404 / 400 / 409
+     * (fst_order_has_ship_mode) as {"error","code"}.
+     */
+    public function set_order_waiting_cost( $request ) {
+        $args = array();
+        foreach ( array( 'label_cost', 'label_source' ) as $field ) {
+            if ( $request->has_param( $field ) ) {
+                $args[ $field ] = $request->get_param( $field );
+            }
+        }
+
+        $result = $this->order_service()->set_waiting_cost( absint( $request['id'] ), $args );
 
         if ( is_wp_error( $result ) ) {
             return $this->error_response( $result );
