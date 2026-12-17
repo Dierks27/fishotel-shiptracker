@@ -1230,6 +1230,24 @@ class FST_Order {
     }
 
     /**
+     * A shipment or order id handed to a service: a whole number, or 0 for
+     * anything else (an array, an object, true / false, null) — read
+     * without a cast that PHP would warn about.
+     *
+     * @param mixed $value
+     * @return int
+     */
+    private static function id_param( $value ) {
+        if ( is_int( $value ) || ( is_float( $value ) && is_finite( $value ) ) ) {
+            return absint( $value );
+        }
+        if ( is_string( $value ) && ctype_digit( trim( $value ) ) ) {
+            return absint( trim( $value ) );
+        }
+        return 0;
+    }
+
+    /**
      * The order named by `waiting_from_order_id`: the shipment's own order
      * or the combined (fulfillment) order it went out with.
      *
@@ -1238,7 +1256,7 @@ class FST_Order {
      * @return WC_Order|WP_Error fst_invalid_waiting_order
      */
     private function named_waiting_holder( $order, $from ) {
-        $from_id = is_scalar( $from ) && ctype_digit( trim( (string) $from ) ) ? (int) trim( (string) $from ) : 0;
+        $from_id = is_scalar( $from ) && ! is_bool( $from ) && ctype_digit( trim( (string) $from ) ) ? (int) trim( (string) $from ) : 0;
         $allowed = array();
         if ( $order ) {
             $allowed[] = (int) $order->get_id();
@@ -1267,7 +1285,7 @@ class FST_Order {
      *               waiting_cost_order_id (int, 0 = none), waiting_cost (describe() of that order, or null).
      */
     public function remove_tracking( $shipment_id ) {
-        $shipment_id = absint( $shipment_id );
+        $shipment_id = self::id_param( $shipment_id );
         $row         = FST_Shipment::get( $shipment_id );
         $box         = $row && ! FST_Shipment::is_letter( $row ) ? FST_Shipment::get_box_cost( $row->tracking_number ) : null;
         $deleted     = FST_Shipment::delete( $shipment_id );
@@ -1944,7 +1962,8 @@ class FST_Order {
      * fst_invalid_materials, fst_unknown_supply, fst_cost_save_failed.
      */
     public function set_label_cost( $shipment_id, array $args ) {
-        $shipment = FST_Shipment::get( absint( $shipment_id ) );
+        $shipment_id = self::id_param( $shipment_id );
+        $shipment    = $shipment_id ? FST_Shipment::get( $shipment_id ) : null;
         if ( ! $shipment ) {
             return new WP_Error( 'fst_shipment_not_found', 'Shipment not found.' );
         }
@@ -1971,7 +1990,15 @@ class FST_Order {
             }
             // The order whose cost the screen showed, when it says (a
             // combined order's card): that one, and no other.
-            $from = isset( $args['waiting_from_order_id'] ) && '' !== (string) $args['waiting_from_order_id'] ? $args['waiting_from_order_id'] : null;
+            // Not sent, null or '' = not named; anything but a plain value
+            // (an array, an object, true / false) is never an order id.
+            $from = array_key_exists( 'waiting_from_order_id', $args ) ? $args['waiting_from_order_id'] : null;
+            if ( is_string( $from ) && '' === trim( $from ) ) {
+                $from = null;
+            }
+            if ( null !== $from && ( ! is_scalar( $from ) || is_bool( $from ) ) ) {
+                return new WP_Error( 'fst_invalid_waiting_order', 'That shipping cost does not belong to this box\'s order or its combined order.' );
+            }
             if ( null !== $from ) {
                 $holder = $this->named_waiting_holder( $shipment_order, $from );
                 if ( is_wp_error( $holder ) ) {
@@ -2228,7 +2255,7 @@ class FST_Order {
      * fst_order_has_ship_mode (409: a local pickup / went in another order's box).
      */
     public function set_waiting_cost( $order_id, array $args ) {
-        $order_id = absint( $order_id );
+        $order_id = self::id_param( $order_id );
         $order    = $order_id ? wc_get_order( $order_id ) : false;
         if ( ! $order instanceof WC_Order ) {
             return new WP_Error( 'fst_order_not_found', 'Order not found.' );

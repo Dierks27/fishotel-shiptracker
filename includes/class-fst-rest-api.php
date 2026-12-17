@@ -243,7 +243,8 @@ class FST_REST_API {
      * to 400 (bad input), 404 (order) or 409 (duplicate on this order).
      */
     public function add_shipment( $request ) {
-        $order_id = absint( $request->get_param( 'order_id' ) );
+        $raw_id   = $request->get_param( 'order_id' );
+        $order_id = is_scalar( $raw_id ) && ! is_bool( $raw_id ) ? absint( $raw_id ) : 0;
 
         // Resolve "order not found" up front: for a regular order with no
         // line_item_ids the service would otherwise answer with the
