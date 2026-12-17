@@ -123,9 +123,53 @@ function current_time( $type ) {
     return 'mysql' === $type ? $fst_test_now : substr( $fst_test_now, 0, 10 );
 }
 
+/**
+ * @var bool When true, every wc_get_order() call hands out its own copy of
+ * the order (FST_Test_Order_Copy) over the one stored order in
+ * $fst_test_orders, as two requests each read the order from the database.
+ */
+$fst_test_order_copies = false;
+
+/**
+ * @var array|null With copies: the orders one simulated request has read
+ * (WooCommerce's order cache of that request — the same copy again, until
+ * the request reads its meta again), or null outside a request: a fresh
+ * copy on every call.
+ */
+$fst_test_request_cache = null;
+
 function wc_get_order( $order_id ) {
-    global $fst_test_orders;
-    return isset( $fst_test_orders[ (int) $order_id ] ) ? $fst_test_orders[ (int) $order_id ] : false;
+    global $fst_test_orders, $fst_test_order_copies, $fst_test_request_cache;
+    if ( ! is_scalar( $order_id ) || ! isset( $fst_test_orders[ (int) $order_id ] ) ) {
+        return false;
+    }
+    if ( ! $fst_test_order_copies ) {
+        return $fst_test_orders[ (int) $order_id ];
+    }
+    if ( null === $fst_test_request_cache ) {
+        return new FST_Test_Order_Copy( $fst_test_orders[ (int) $order_id ] );
+    }
+    if ( ! isset( $fst_test_request_cache[ (int) $order_id ] ) ) {
+        $fst_test_request_cache[ (int) $order_id ] = new FST_Test_Order_Copy( $fst_test_orders[ (int) $order_id ] );
+    }
+    return $fst_test_request_cache[ (int) $order_id ];
+}
+
+/**
+ * Run $call as one request of its own: its own order cache, which a
+ * request run inside it (another tab) does not share.
+ *
+ * @return mixed What $call returned.
+ */
+function fst_test_as_request( callable $call ) {
+    global $fst_test_request_cache;
+    $outer                  = $fst_test_request_cache;
+    $fst_test_request_cache = array();
+    try {
+        return $call();
+    } finally {
+        $fst_test_request_cache = $outer;
+    }
 }
 
 /**
@@ -312,6 +356,40 @@ class WC_Order {
         unset( $this->meta[ $key ], $this->meta_ids[ $key ] );
     }
 
+    /** WC_Data::add_meta_data(): a new row (with $unique, the old rows of the key go). */
+    public function add_meta_data( $key, $value, $unique = false ) {
+        unset( $this->meta_ids[ $key ] );
+        $this->update_meta_data( $key, $value );
+    }
+
+    /**
+     * The stored order, as a copy's save() reaches it: add a row (its new
+     * id), update the row with this id (false when it is gone: nothing is
+     * written, as WooCommerce's UPDATE of a missing meta id), the rows.
+     */
+    public function fst_test_add_row( $key, $value ) {
+        $this->meta[ $key ]     = $value;
+        $this->meta_ids[ $key ] = self::$next_meta_id++;
+        return $this->meta_ids[ $key ];
+    }
+
+    public function fst_test_update_row( $meta_id, $key, $value ) {
+        if ( ! isset( $this->meta_ids[ $key ] ) || $this->meta_ids[ $key ] !== (int) $meta_id ) {
+            return false;
+        }
+        $this->meta[ $key ] = $value;
+        return true;
+    }
+
+    /** The stored rows as the order stores' read_meta() gives them. */
+    public function fst_test_rows() {
+        $rows = array();
+        foreach ( $this->meta as $key => $value ) {
+            $rows[] = (object) array( 'meta_id' => isset( $this->meta_ids[ $key ] ) ? $this->meta_ids[ $key ] : 0, 'meta_key' => $key, 'meta_value' => $value );
+        }
+        return $rows;
+    }
+
     /**
      * The meta as WooCommerce hands it out: objects with id, key, value.
      *
@@ -469,13 +547,219 @@ function delete_metadata_by_mid( $meta_type, $meta_id ) {
     return false;
 }
 
-/** The HPOS order store: delete_meta() answers whether a row went. */
+/** @var callable|null Run once just before an order store reads an order's meta rows (read_meta()). */
+$fst_test_before_meta_read = null;
+
+/** @var callable|null Run once when a copy of an order (FST_Test_Order_Copy) starts to save its meta. */
+$fst_test_before_meta_save = null;
+
+/** @var array Every read_meta() of an order store: the order id. And every clear_cached_data(): the ids. */
+$fst_test_meta_reads   = array();
+$fst_test_cache_clears = array();
+
+/**
+ * The order data store (the posts store's and the HPOS store's methods the
+ * plugin calls): delete_meta() answers whether a row went; read_meta()
+ * reads the stored rows (meta_id, meta_key, meta_value); clear_cached_data().
+ */
 class FST_Test_Order_Store {
     public function delete_meta( &$order, $meta ) {
         global $fst_test_row_deletes;
         fst_test_run_before_row_delete();
         $fst_test_row_deletes[] = array( 'hpos', (int) $meta->id );
         return $order->fst_test_delete_row( $meta->id );
+    }
+
+    public function read_meta( &$order ) {
+        global $fst_test_before_meta_read, $fst_test_meta_reads;
+        if ( $fst_test_before_meta_read ) {
+            $callback                  = $fst_test_before_meta_read;
+            $fst_test_before_meta_read = null;
+            call_user_func( $callback );
+        }
+        $stored                = $order instanceof FST_Test_Order_Copy ? $order->store : $order;
+        $fst_test_meta_reads[] = $stored->get_id();
+        return $stored->fst_test_rows();
+    }
+
+    public function clear_cached_data( array $order_ids ) {
+        global $fst_test_cache_clears;
+        $fst_test_cache_clears[] = $order_ids;
+        return array_fill_keys( $order_ids, true );
+    }
+}
+
+/**
+ * One request's copy of an order: its meta is read from the stored order
+ * when the copy is made and on read_meta_data(), and written back only by
+ * save() — row by row by meta id, as WC_Data::save_meta_data() does (an
+ * update of a row that is gone writes nothing). Everything else (items,
+ * notes, status) is the stored order's.
+ */
+class FST_Test_Order_Copy extends WC_Order {
+    /** @var WC_Order The stored order. */
+    public $store;
+
+    /** @var array[] id, key, value, state ('' / 'changed' / 'deleted'); id 0 = not stored yet. */
+    private $rows = array();
+
+    public function __construct( WC_Order $store ) {
+        $this->store = $store;
+        $this->load();
+    }
+
+    private function load() {
+        $this->rows = array();
+        foreach ( $this->store->get_meta_data() as $meta ) {
+            $this->rows[] = array( 'id' => (int) $meta->id, 'key' => $meta->key, 'value' => $meta->value, 'state' => '' );
+        }
+    }
+
+    public function read_meta_data( $force_read = false ) {
+        $this->meta_reads++;
+        $this->store->meta_reads++;
+        $this->load();
+    }
+
+    public function get_meta( $key ) {
+        foreach ( $this->rows as $row ) {
+            if ( $row['key'] === $key && 'deleted' !== $row['state'] ) {
+                return $row['value'];
+            }
+        }
+        return '';
+    }
+
+    public function has_meta( $key ) {
+        foreach ( $this->rows as $row ) {
+            if ( $row['key'] === $key && 'deleted' !== $row['state'] ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public function get_meta_data() {
+        $list = array();
+        foreach ( $this->rows as $row ) {
+            if ( 'deleted' !== $row['state'] ) {
+                $list[] = (object) array( 'id' => $row['id'], 'key' => $row['key'], 'value' => $row['value'] );
+            }
+        }
+        return $list;
+    }
+
+    public function update_meta_data( $key, $value ) {
+        foreach ( $this->rows as $i => $row ) {
+            if ( $row['key'] === $key && 'deleted' !== $row['state'] ) {
+                $this->rows[ $i ]['value'] = $value;
+                if ( $row['id'] ) {
+                    $this->rows[ $i ]['state'] = 'changed';
+                }
+                return;
+            }
+        }
+        $this->rows[] = array( 'id' => 0, 'key' => $key, 'value' => $value, 'state' => '' );
+    }
+
+    public function delete_meta_data( $key ) {
+        foreach ( $this->rows as $i => $row ) {
+            if ( $row['key'] === $key ) {
+                if ( $row['id'] ) {
+                    $this->rows[ $i ]['state'] = 'deleted';
+                } else {
+                    unset( $this->rows[ $i ] );
+                }
+            }
+        }
+    }
+
+    public function add_meta_data( $key, $value, $unique = false ) {
+        if ( $unique ) {
+            $this->delete_meta_data( $key );
+        }
+        $this->rows[] = array( 'id' => 0, 'key' => $key, 'value' => $value, 'state' => '' );
+    }
+
+    public function fst_test_delete_row( $meta_id ) {
+        return $this->store->fst_test_delete_row( $meta_id );
+    }
+
+    public function save() {
+        global $fst_test_before_meta_save;
+        if ( $fst_test_before_meta_save ) {
+            $callback                  = $fst_test_before_meta_save;
+            $fst_test_before_meta_save = null;
+            call_user_func( $callback );
+        }
+        foreach ( $this->rows as $i => $row ) {
+            if ( 'deleted' === $row['state'] ) {
+                $this->store->fst_test_delete_row( $row['id'] );
+                unset( $this->rows[ $i ] );
+            } elseif ( ! $row['id'] ) {
+                $this->rows[ $i ]['id'] = $this->store->fst_test_add_row( $row['key'], $row['value'] );
+            } elseif ( 'changed' === $row['state'] ) {
+                $this->store->fst_test_update_row( $row['id'], $row['key'], $row['value'] );
+                $this->rows[ $i ]['state'] = '';
+            }
+        }
+        return $this->store->save();
+    }
+
+    public function get_id() {
+        return $this->store->get_id();
+    }
+
+    public function get_order_number() {
+        return $this->store->get_order_number();
+    }
+
+    public function get_items() {
+        return $this->store->get_items();
+    }
+
+    public function get_status() {
+        return $this->store->get_status();
+    }
+
+    public function set_status( $status, $note = '' ) {
+        $this->store->set_status( $status, $note );
+    }
+
+    public function update_status( $status, $note = '' ) {
+        return $this->store->update_status( $status, $note );
+    }
+
+    public function has_status( $statuses ) {
+        return $this->store->has_status( $statuses );
+    }
+
+    public function add_order_note( $note, $is_customer_note = false ) {
+        $this->store->add_order_note( $note, $is_customer_note );
+    }
+
+    public function get_shipping_total() {
+        return $this->store->get_shipping_total();
+    }
+
+    public function get_total_shipping_refunded() {
+        return $this->store->get_total_shipping_refunded();
+    }
+
+    public function get_billing_first_name() {
+        return $this->store->get_billing_first_name();
+    }
+
+    public function get_billing_email() {
+        return $this->store->get_billing_email();
+    }
+
+    public function get_formatted_billing_full_name() {
+        return $this->store->get_formatted_billing_full_name();
+    }
+
+    public function get_edit_order_url() {
+        return $this->store->get_edit_order_url();
     }
 }
 

@@ -9,7 +9,10 @@
  * The second request is run from inside the first, at each point between
  * the first one reading the waiting cost and finishing with it: before its
  * claim (the meta row's delete), between the claim and the box write, and
- * after the box write. The order store is the posts store (HPOS off) and
+ * after the box write. Each request reads its own copy of the order over
+ * one stored order and keeps it (tests/bootstrap.php,
+ * $fst_test_order_copies, fst_test_as_request()), so a request holds a
+ * copy read before the other one took the cost. The order store is the posts store (HPOS off) and
  * the HPOS tables (on). A box write that fails puts the cost back.
  *
  * Exit code 0 = all assertions passed, 1 = at least one failed.
@@ -18,6 +21,12 @@
  */
 
 require __DIR__ . '/bootstrap.php';
+
+// Each request (fst_test_as_request()) reads its own copy of the order
+// over one stored order and keeps it, as WooCommerce's order cache does:
+// a request holds a stale copy once another one has changed the order.
+// Outside a request every wc_get_order() call is a fresh copy.
+$fst_test_order_copies = true;
 
 $wpdb = new FST_Test_WPDB();
 
@@ -47,14 +56,15 @@ function fst_test_order_with_cost( $order_id ) {
 
 /** add_tracking() for one line of the order, asking for the waiting cost. */
 function fst_test_add( $order_id, $tracking_number, $line ) {
-    global $service;
-    return $service->add_tracking( array(
-        'order_id'         => $order_id,
-        'tracking_number'  => $tracking_number,
-        'carrier'          => 'ups',
-        'line_item_ids'    => array( $order_id * 10 + $line ),
-        'use_waiting_cost' => '1',
-    ) );
+    return fst_test_as_request( function () use ( $order_id, $tracking_number, $line ) {
+        return $GLOBALS['service']->add_tracking( array(
+            'order_id'         => $order_id,
+            'tracking_number'  => $tracking_number,
+            'carrier'          => 'ups',
+            'line_item_ids'    => array( $order_id * 10 + $line ),
+            'use_waiting_cost' => '1',
+        ) );
+    } );
 }
 
 /**
@@ -142,7 +152,9 @@ foreach ( array( false, true ) as $hpos ) {
     $fst_test_before_row_delete = function () use ( &$added, $order_id, $base ) {
         $added = fst_test_add( $order_id, '1ZTESTCARDADD' . $base, 2 );
     };
-    $button = $service->set_label_cost( $card['shipment_id'], array( 'use_waiting_cost' => '1', 'box_weight' => '3' ) );
+    $button = fst_test_as_request( function () use ( $card ) {
+        return $GLOBALS['service']->set_label_cost( $card['shipment_id'], array( 'use_waiting_cost' => '1', 'box_weight' => '3' ) );
+    } );
     $fst_test_before_row_delete = null;
     fst_assert_error( $button, 'fst_no_waiting_cost', 'the button pressed while an add took the cost: refused' );
     fst_assert_same( array( null, null ), array( FST_Shipment::get_box_cost( '1ZTESTCARD' . $base )['label_cost'], FST_Shipment::get_box_cost( '1ZTESTCARD' . $base )['box_weight'] ), 'and it wrote nothing on its box' );
@@ -153,7 +165,9 @@ foreach ( array( false, true ) as $hpos ) {
     $card   = $service->add_tracking( array( 'order_id' => $order_id, 'tracking_number' => '1ZTESTCARDB' . $base, 'carrier' => 'ups', 'line_item_ids' => array( $order_id * 10 + 1 ) ) );
     $button = null;
     $wpdb->before_update = function () use ( &$button, $card ) {
-        $button = $GLOBALS['service']->set_label_cost( $card['shipment_id'], array( 'use_waiting_cost' => '1' ) );
+        $button = fst_test_as_request( function () use ( $card ) {
+            return $GLOBALS['service']->set_label_cost( $card['shipment_id'], array( 'use_waiting_cost' => '1' ) );
+        } );
     };
     $added = fst_test_add( $order_id, '1ZTESTCARDBADD' . $base, 2 );
     $wpdb->before_update = null;
