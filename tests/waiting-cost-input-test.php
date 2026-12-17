@@ -299,6 +299,58 @@ foreach ( $odd as $name => $value ) {
 }
 
 // ---------------------------------------------------------------------------
+echo "The AJAX actions, one field at a time, with order 1 and shipment 1 there\n";
+// ---------------------------------------------------------------------------
+
+// absint() reads an array, and "1" followed by letters, as 1: order 1 and
+// shipment 1 exist here, so a value read that way would act on them.
+$fst_test_orders[1] = new WC_Order( 1, array( 11 ) );
+$service->set_waiting_cost( 1, array( 'label_cost' => '12.50', 'label_source' => 'EverythingAquatic' ) );
+$shipment_one = FST_Shipment::get( 1 );
+fst_assert_same( true, (bool) $shipment_one, 'shipment 1 is there' );
+$shipment_one_box = FST_Shipment::get_box_cost( $shipment_one->tracking_number );
+
+$bad = array(
+    'an array'             => array( 96 ),
+    'an object-like array' => array( 'id' => 96 ),
+    'a 100 kB string'      => '1' . str_repeat( 'x', 102400 ),
+);
+$refused_holder = 'That shipping cost does not belong to this box\'s order or its combined order.';
+
+foreach ( $bad as $name => $value ) {
+    $_POST  = array( 'nonce' => 'valid', 'order_id' => $value, 'label_cost' => '3' );
+    $answer = fst_test_quiet( "ajax_set_waiting_cost order_id {$name}", function () use ( $service ) {
+        $service->ajax_set_waiting_cost();
+    } );
+    fst_assert_same( array( false, 'Order ID required.' ), array( $answer->success, $answer->data ), "ajax_set_waiting_cost order_id {$name}: refused" );
+    fst_assert_same( '12.50', FST_Waiting_Cost::get( 1 )['label_cost'], "ajax_set_waiting_cost order_id {$name}: order 1 untouched" );
+
+    $_POST  = array( 'nonce' => 'valid', 'shipment_id' => $value, 'label_cost' => '7' );
+    $answer = fst_test_quiet( "ajax_set_label_cost shipment_id {$name}", function () use ( $service ) {
+        $service->ajax_set_label_cost();
+    } );
+    fst_assert_same( array( false, 'Shipment ID required.' ), array( $answer->success, $answer->data ), "ajax_set_label_cost shipment_id {$name}: refused" );
+    fst_assert_same( $shipment_one_box, FST_Shipment::get_box_cost( $shipment_one->tracking_number ), "ajax_set_label_cost shipment_id {$name}: shipment 1's box untouched" );
+
+    $_POST  = array( 'nonce' => 'valid', 'shipment_id' => $value );
+    $answer = fst_test_quiet( "ajax_remove_tracking shipment_id {$name}", function () use ( $service ) {
+        $service->ajax_remove_tracking();
+    } );
+    fst_assert_same( array( false, 'Shipment ID required.' ), array( $answer->success, $answer->data ), "ajax_remove_tracking shipment_id {$name}: refused" );
+    fst_assert_same( true, (bool) FST_Shipment::get( 1 ), "ajax_remove_tracking shipment_id {$name}: shipment 1 still there" );
+
+    $id          = $next++;
+    $shipment_id = fst_test_fresh( $id );
+    $_POST       = array( 'nonce' => 'valid', 'shipment_id' => (string) $shipment_id, 'use_waiting_cost' => '1', 'waiting_from_order_id' => $value );
+    $answer      = fst_test_quiet( "ajax_set_label_cost waiting_from_order_id {$name}", function () use ( $service ) {
+        $service->ajax_set_label_cost();
+    } );
+    fst_assert_same( array( false, $refused_holder ), array( $answer->success, $answer->data ), "ajax_set_label_cost waiting_from_order_id {$name}: refused, as REST refuses it" );
+    fst_assert_same( array( null, '12.50' ), fst_test_state( $id ), "ajax_set_label_cost waiting_from_order_id {$name}: the box has no cost, the cost still waits" );
+}
+$_POST = array();
+
+// ---------------------------------------------------------------------------
 echo "The AJAX actions with arrays in every field\n";
 // ---------------------------------------------------------------------------
 
