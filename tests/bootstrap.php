@@ -381,6 +381,23 @@ class WC_Order {
         return true;
     }
 
+    /**
+     * An UPDATE of the row with this id, answered as the order stores
+     * answer it (MySQL's rows changed): true only when the row is there
+     * and its value is different; false when it is gone (nothing written)
+     * or already holds this value.
+     */
+    public function fst_test_change_row( $meta_id, $key, $value ) {
+        if ( ! isset( $this->meta_ids[ $key ] ) || $this->meta_ids[ $key ] !== (int) $meta_id ) {
+            return false;
+        }
+        if ( $this->meta[ $key ] === $value ) {
+            return false;
+        }
+        $this->meta[ $key ] = $value;
+        return true;
+    }
+
     /** The stored rows as the order stores' read_meta() gives them. */
     public function fst_test_rows() {
         $rows = array();
@@ -550,6 +567,58 @@ function delete_metadata_by_mid( $meta_type, $meta_id ) {
 /** @var callable|null Run once just before an order store reads an order's meta rows (read_meta()). */
 $fst_test_before_meta_read = null;
 
+/** @var callable|null Run once just after an order store read an order's meta rows (read_meta()). */
+$fst_test_after_meta_read = null;
+
+/** @var callable|null Run once just before / just after a meta row is updated by id (the store's update_meta(), update_metadata_by_mid()). */
+$fst_test_before_row_update = null;
+$fst_test_after_row_update  = null;
+
+/** @var array Every update of a meta row by id: array( 'cpt' | 'hpos', meta id, answer ). */
+$fst_test_row_updates = array();
+
+/** Run a one-shot callback held in a global, if one is set. */
+function fst_test_run_once( $name ) {
+    if ( ! empty( $GLOBALS[ $name ] ) ) {
+        $callback         = $GLOBALS[ $name ];
+        $GLOBALS[ $name ] = null;
+        call_user_func( $callback );
+    }
+}
+
+/**
+ * Update one stored meta row by id, as the order stores do: the answer is
+ * whether a row was changed. Without copies ($fst_test_order_copies off)
+ * the order object IS the stored order, so its update_meta_data() has
+ * already written the value: the answer is then whether the row is there.
+ */
+function fst_test_update_row_by_id( $kind, $stored, $meta_id, $key, $value ) {
+    global $fst_test_orders, $fst_test_row_updates, $fst_test_order_copies;
+    fst_test_run_once( 'fst_test_before_row_update' );
+    $answer = false;
+    foreach ( null === $stored ? $fst_test_orders : array( $stored ) as $order ) {
+        if ( ! $fst_test_order_copies && $order->fst_test_update_row( $meta_id, $key, $value ) ) {
+            $answer = true;
+            break;
+        }
+        if ( $fst_test_order_copies && $order->fst_test_change_row( $meta_id, $key, $value ) ) {
+            $answer = true;
+            break;
+        }
+    }
+    $fst_test_row_updates[] = array( $kind, (int) $meta_id, $answer );
+    fst_test_run_once( 'fst_test_after_row_update' );
+    return $answer;
+}
+
+/**
+ * WordPress's update_metadata_by_mid() for the posts store: true when the
+ * row was there and its value changed, false otherwise.
+ */
+function update_metadata_by_mid( $meta_type, $meta_id, $meta_value, $meta_key = false ) {
+    return fst_test_update_row_by_id( 'cpt', null, $meta_id, $meta_key, $meta_value );
+}
+
 /** @var callable|null Run once when a copy of an order (FST_Test_Order_Copy) starts to save its meta. */
 $fst_test_before_meta_save = null;
 
@@ -582,7 +651,15 @@ class FST_Test_Order_Store {
         }
         $stored                = $order instanceof FST_Test_Order_Copy ? $order->store : $order;
         $fst_test_meta_reads[] = $stored->get_id();
-        return $stored->fst_test_rows();
+        $rows                  = $stored->fst_test_rows();
+        fst_test_run_once( 'fst_test_after_meta_read' );
+        return $rows;
+    }
+
+    /** The HPOS store's update_meta(): true only when a row was changed. */
+    public function update_meta( &$order, $meta ) {
+        $stored = $order instanceof FST_Test_Order_Copy ? $order->store : $order;
+        return fst_test_update_row_by_id( 'hpos', $stored, $meta->id, $meta->key, $meta->value );
     }
 
     public function clear_cached_data( array $order_ids ) {
