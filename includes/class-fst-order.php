@@ -2391,7 +2391,8 @@ class FST_Order {
             wp_send_json_error( 'Permission denied.' );
         }
 
-        $order_id = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : 0;
+        // id_param(), not absint(): absint() reads an array, or "1abc", as 1.
+        $order_id = isset( $_POST['order_id'] ) ? self::id_param( wp_unslash( $_POST['order_id'] ) ) : 0; // phpcs:ignore WordPress.Security -- a whole number or 0.
         if ( ! $order_id ) {
             wp_send_json_error( 'Order ID required.' );
         }
@@ -2428,7 +2429,8 @@ class FST_Order {
             wp_send_json_error( 'Permission denied.' );
         }
 
-        $shipment_id = isset( $_POST['shipment_id'] ) ? absint( $_POST['shipment_id'] ) : 0;
+        // id_param(), not absint(): absint() reads an array, or "1abc", as 1.
+        $shipment_id = isset( $_POST['shipment_id'] ) ? self::id_param( wp_unslash( $_POST['shipment_id'] ) ) : 0; // phpcs:ignore WordPress.Security -- a whole number or 0.
         if ( ! $shipment_id ) {
             wp_send_json_error( 'Shipment ID required.' );
         }
@@ -2445,8 +2447,10 @@ class FST_Order {
         if ( isset( $_POST['use_waiting_cost'] ) && is_scalar( $_POST['use_waiting_cost'] ) ) {
             $args['use_waiting_cost'] = sanitize_text_field( wp_unslash( $_POST['use_waiting_cost'] ) );
         }
-        if ( isset( $_POST['waiting_from_order_id'] ) && is_scalar( $_POST['waiting_from_order_id'] ) ) {
-            $args['waiting_from_order_id'] = sanitize_text_field( wp_unslash( $_POST['waiting_from_order_id'] ) );
+        if ( isset( $_POST['waiting_from_order_id'] ) ) {
+            // Anything but a plain value is handed on as one (an empty
+            // array), so set_label_cost() refuses it as REST does.
+            $args['waiting_from_order_id'] = is_scalar( $_POST['waiting_from_order_id'] ) ? sanitize_text_field( wp_unslash( $_POST['waiting_from_order_id'] ) ) : array();
         }
 
         $result = $this->set_label_cost( $shipment_id, $args );
@@ -2469,7 +2473,8 @@ class FST_Order {
             wp_send_json_error( 'Permission denied.' );
         }
 
-        $shipment_id = isset( $_POST['shipment_id'] ) ? absint( $_POST['shipment_id'] ) : 0;
+        // id_param(), not absint(): absint() reads an array, or "1abc", as 1.
+        $shipment_id = isset( $_POST['shipment_id'] ) ? self::id_param( wp_unslash( $_POST['shipment_id'] ) ) : 0; // phpcs:ignore WordPress.Security -- a whole number or 0.
         if ( ! $shipment_id ) {
             wp_send_json_error( 'Shipment ID required.' );
         }
